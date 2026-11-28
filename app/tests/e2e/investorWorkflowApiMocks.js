@@ -100,6 +100,10 @@ export async function installInvestorWorkflowApiMocks(page, options = {}) {
     let remainingScreenerValidationFailures = options.invalidScreenerAttempts ?? 0;
     let authenticated = !options.initiallyUnauthenticated;
     let remainingLoginFailures = options.failedLoginAttempts ?? 0;
+    // The real auth flow advances a signed, role-specific selector before
+    // login/logout. These deterministic records model that protocol for UI
+    // journeys without pretending to verify an application-key HMAC.
+    const authTransitions = new Map();
     const fundamentalInsights = options.fundamentalInsights ?? {
         as_of: '2026-09-25',
         freshness: { status: 'fresh' },
@@ -181,6 +185,27 @@ export async function installInvestorWorkflowApiMocks(page, options = {}) {
         if (path.endsWith('/api/auth/csrf-token')) {
             return json(route, { token: 'e2e-csrf' });
         }
+        if (path.endsWith('/api/auth/transition') && method === 'POST') {
+            const context = request.headers()['x-stox-auth-context'] === 'admin' ? 'admin' : 'investor';
+            const transitionId = request.postDataJSON()?.transition_id;
+            if (request.headers()['x-csrf-token'] !== 'e2e-csrf') {
+                return json(route, { message: 'CSRF token missing.' }, 419);
+            }
+            if (!/^[a-f0-9]{64}$/.test(transitionId ?? '')) {
+                return json(route, { message: 'Invalid transition.' }, 422);
+            }
+            const generation = (authTransitions.get(context)?.transition_generation ?? 0) + 1;
+            const transition = {
+                transition_id: transitionId,
+                transition_generation: generation,
+                transition_lease_expires: Math.floor(Date.now() / 1000) + (401 * 24 * 60 * 60),
+                // A stable synthetic signature shape lets the client exercise
+                // selector construction; only backend tests verify real HMACs.
+                transition_lease_signature: context === 'admin' ? 'a'.repeat(64) : 'b'.repeat(64),
+            };
+            authTransitions.set(context, transition);
+            return json(route, transition);
+        }
         if (path.endsWith('/api/auth/me') && method === 'GET') {
             if (!authenticated) {
                 return json(route, { message: 'Unauthenticated.' }, 401);
@@ -210,6 +235,17 @@ export async function installInvestorWorkflowApiMocks(page, options = {}) {
             } });
         }
         if (path.endsWith('/api/auth/login') && method === 'POST') {
+            const context = request.headers()['x-stox-auth-context'] === 'admin' ? 'admin' : 'investor';
+            const transition = authTransitions.get(context);
+            const payload = request.postDataJSON() ?? {};
+            if (request.headers()['x-csrf-token'] !== 'e2e-csrf'
+                || !transition
+                || payload.transition_id !== transition.transition_id
+                || payload.transition_generation !== transition.transition_generation
+                || payload.transition_lease_expires !== transition.transition_lease_expires
+                || payload.transition_lease_signature !== transition.transition_lease_signature) {
+                return json(route, { message: 'Current signed auth transition and CSRF token required.' }, 419);
+            }
             if (remainingLoginFailures > 0) {
                 remainingLoginFailures -= 1;
                 return json(route, { message: options.loginErrorMessage ?? 'Email or password is incorrect.' }, 422);
