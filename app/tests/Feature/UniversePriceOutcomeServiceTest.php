@@ -147,6 +147,33 @@ class UniversePriceOutcomeServiceTest extends TestCase
         ]);
     }
 
+    public function test_immediate_identity_conflict_is_systemic_even_when_cached_price_exists(): void
+    {
+        $stock = $this->stock();
+        $date = '2026-10-26';
+        StockPrice::query()->create([
+            'stock_id' => $stock->id, 'price_date' => $date, 'open_price' => 10, 'high_price' => 11,
+            'low_price' => 9, 'close_price' => 10, 'adjusted_close_price' => 10,
+            'volume' => 100, 'provider_source' => 'nse', 'data_source' => 'nse',
+        ]);
+
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => $date]],
+            'files' => [[
+                'exchange' => 'NSE', 'date' => $date, 'status' => 'identity_conflict',
+                'failure_stage' => 'identity_validation', 'retry_attempt' => 1,
+                'retry_after' => '2026-10-26T20:00:00+05:30',
+                'source_revision_sha256' => hash('sha256', 'conflicted-source'),
+            ]],
+        ]], collect([$stock]), 'immediate-identity-conflict-with-cached-price');
+
+        $this->assertDatabaseHas('portfolio_universe_price_session_outcomes', [
+            'stock_id' => $stock->id, 'session_date' => $date, 'outcome' => 'systemic_error',
+            'price_present' => true, 'failure_stage' => 'identity_validation',
+            'source_revision_sha256' => hash('sha256', 'conflicted-source'),
+        ]);
+    }
+
     public function test_legacy_iso_retry_instant_is_persisted_as_utc_and_malformed_value_fails_closed(): void
     {
         $stock = $this->stock();
