@@ -290,9 +290,20 @@ class UserInviteTest extends TestCase
 
         $this->postJson('/api/auth/logout')->assertOk();
 
-        $response = $this->postJson('/api/auth/login', [
+        // A current versioned selector opts the modern browser into strict
+        // guest-probe semantics; headerless native guests keep the legacy
+        // 200/user:null contract.
+        $transitionId = bin2hex(random_bytes(32));
+        $transition = parent::postJson('/api/auth/transition', ['transition_id' => $transitionId])->assertOk()->json();
+        $selector = $this->authSelector($transitionId, $transition);
+
+        $response = $this->withHeader('X-Stox-Session-Selector', $selector)->postJson('/api/auth/login', [
             'email' => $email,
             'password' => 'anything',
+            'transition_id' => $transitionId,
+            'transition_generation' => $transition['transition_generation'],
+            'transition_lease_expires' => $transition['transition_lease_expires'],
+            'transition_lease_signature' => $transition['transition_lease_signature'],
         ]);
 
         $response->assertUnprocessable()
@@ -305,7 +316,7 @@ class UserInviteTest extends TestCase
 
         $this->assertGuest('web');
         $this->assertArrayNotHasKey('invite_token', $response->json());
-        $this->getJson('/api/auth/me')->assertOk()->assertJson(['user' => null]);
+        $this->getJson('/api/auth/me')->assertUnauthorized()->assertJson(['user' => null]);
     }
 
     public function test_registered_user_login_unchanged(): void

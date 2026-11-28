@@ -9,6 +9,7 @@ use App\Http\Middleware\LidoTelemetryHttpMiddleware;
 use App\Http\Middleware\DebugAgentToken;
 use App\Http\Middleware\EnsurePersonalApiTokenScope;
 use App\Http\Middleware\EnsureAuthSessionRole;
+use App\Http\Middleware\EnsureCurrentAuthTransition;
 use App\Http\Middleware\EnsureAiRuntimeServiceKey;
 use App\Http\Middleware\EnsureUserIsAdmin;
 use App\Http\Middleware\ResolveActivePortfolio;
@@ -50,6 +51,7 @@ $application = Application::configure(basePath: dirname(__DIR__))
         $middleware->prepend(SelectAuthSessionContext::class);
         $middleware->prependToGroup('api', DebugAgentToken::class);
         $middleware->appendToGroup('api', AssignRequestId::class);
+        $middleware->appendToGroup('api', EnsureCurrentAuthTransition::class);
         $middleware->appendToGroup('api', LidoTelemetryHttpMiddleware::class);
         $middleware->appendToGroup('web', AssignRequestId::class);
         $middleware->appendToGroup('web', LidoTelemetryHttpMiddleware::class);

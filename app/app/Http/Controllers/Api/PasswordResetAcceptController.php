@@ -69,6 +69,7 @@ class PasswordResetAcceptController extends Controller
         Auth::shouldUse('web');
         $request->session()->put('logged_in_at', now()->timestamp);
         $request->session()->regenerate();
+        Auth::guard('web')->bindRememberCredentialToCurrentSession($request->session()->getId());
 
         // PD-006: keep the newly established session; revoke all pre-existing others.
         // Remember token already rotated above.

@@ -37,19 +37,20 @@ if (($argv[1] ?? null) === 'expire-session') {
     exit($updated === 1 ? 0 : 1);
 }
 
-if (($argv[1] ?? null) === 'revoke-remember') {
+if (($argv[1] ?? null) === 'revoke-device-session') {
     $email = $argv[2] ?? '';
-    if (! str_ends_with($email, '@auth-e2e.example.test')) {
-        fwrite(STDERR, "Refusing remember-token rotation outside disposable auth identities.\n");
+    $sessionId = $argv[3] ?? '';
+    if (! str_ends_with($email, '@auth-e2e.example.test')
+        || ! preg_match('/^[A-Za-z0-9,-]{20,128}$/', $sessionId)) {
+        fwrite(STDERR, "Refusing device revocation outside disposable auth identities.\n");
         exit(64);
     }
     $user = User::query()->where('email', $email)->first();
     if (! $user) {
         exit(1);
     }
-    $user->setRememberToken(bin2hex(random_bytes(30)));
-    $user->save();
-    exit(0);
+    exit(app(\App\Services\SessionManagementService::class)
+        ->destroySession((int) $user->id, $sessionId, 'fixture-non-current-session') ? 0 : 1);
 }
 
 foreach (['investor-a', 'investor-b', 'admin'] as $name) {
@@ -87,3 +88,12 @@ foreach (['investor-a', 'investor-b', 'admin'] as $name) {
         ]);
     }
 }
+
+Illuminate\Support\Facades\DB::table('google_identities')->insert([
+    'user_id' => User::query()->where('email', 'investor-a@auth-e2e.example.test')->value('id'),
+    'issuer' => 'https://accounts.google.com',
+    'subject' => 'fixture-google-investor-a',
+    'email_at_link' => 'investor-a@auth-e2e.example.test',
+    'created_at' => now(),
+    'updated_at' => now(),
+]);

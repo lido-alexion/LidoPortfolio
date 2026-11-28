@@ -11,7 +11,8 @@ import api from '../api';
 import { ensureCsrfCookie, resetCsrfCookie } from '../auth/csrf';
 import { consumeRedirectPath, saveRedirectPath } from '../auth/redirect';
 import { clearDashboardCachesForUser } from '../utils/dashboardCache';
-import { setAuthSessionUserId } from '../auth/sessionContext';
+import { getAuthSessionContext, setAuthSessionUserId } from '../auth/sessionContext';
+import { beginAuthTransition, isAuthTransitionLeaseExpired, isCurrentAuthTransition, publishAuthTransitionCommitted } from '../auth/transition';
 
 const AuthContext = createContext(null);
 
@@ -83,34 +84,53 @@ export function AuthProvider({ children }) {
 
         window.addEventListener('portfolio-unauthorized', onUnauthorized);
 
+        const onAuthTransitionCommitted = (event) => {
+            if (event.key !== `stox_auth_transition_commit_${getAuthSessionContext()}`) return;
+            identityGeneration.current += 1;
+            resetCsrfCookie();
+            if (userRef.current) {
+                setSessionExpired(true);
+                saveRedirectPath(window.location.pathname);
+            }
+            void refreshUser();
+        };
+        window.addEventListener('storage', onAuthTransitionCommitted);
+
         return () => {
             cancelled = true;
             window.removeEventListener('portfolio-unauthorized', onUnauthorized);
+            window.removeEventListener('storage', onAuthTransitionCommitted);
         };
     }, [refreshUser]);
 
     const login = useCallback(async ({ email, password, remember = false }) => {
-        identityGeneration.current += 1;
+        const generation = ++identityGeneration.current;
+        if (isAuthTransitionLeaseExpired()) await ensureCsrfCookie({ force: true, transition: true });
+        const transition = await beginAuthTransition();
         setSessionExpired(false);
 
         const attempt = async () => {
-            await ensureCsrfCookie({ force: true });
-            return api.post('/auth/login', { email, password, remember });
+            await ensureCsrfCookie({ force: true, transition: true });
+            return api.post('/auth/login', { email, password, remember, ...transition });
         };
 
         try {
             const res = await attempt();
+            if (generation !== identityGeneration.current || !isCurrentAuthTransition(transition)) return null;
             identityGeneration.current += 1;
             setUser(res.data.user);
             setAuthSessionUserId(res.data.user?.id);
+            publishAuthTransitionCommitted();
             return res.data.user;
         } catch (error) {
             if (error?.response?.status === 419) {
                 resetCsrfCookie();
                 const res = await attempt();
+                if (generation !== identityGeneration.current || !isCurrentAuthTransition(transition)) return null;
                 identityGeneration.current += 1;
                 setUser(res.data.user);
                 setAuthSessionUserId(res.data.user?.id);
+                publishAuthTransitionCommitted();
                 return res.data.user;
             }
             throw error;
@@ -121,22 +141,36 @@ export function AuthProvider({ children }) {
         throw new Error('Registration is invite-only. Use the link from your administrator.');
     }, []);
 
-    const logout = useCallback(async () => {
+    const acceptGoogleLogin = useCallback((nextUser) => {
         identityGeneration.current += 1;
+        setUser(nextUser);
+        setAuthSessionUserId(nextUser?.id);
+        setSessionExpired(false);
+        publishAuthTransitionCommitted();
+        return nextUser;
+    }, []);
+
+    const logout = useCallback(async () => {
+        const generation = ++identityGeneration.current;
+        if (isAuthTransitionLeaseExpired()) await ensureCsrfCookie({ force: true, transition: true });
+        const transition = await beginAuthTransition();
         const previousUserId = userRef.current?.id;
         try {
-            await api.post('/auth/logout', {}, { skipErrorToast: true });
+            await api.post('/auth/logout', transition, { skipErrorToast: true });
         } catch (error) {
+            if (generation !== identityGeneration.current) return false;
             // A 401 means there is no authenticated session left to end.
             if (error?.response?.status !== 401) {
                 throw error;
             }
         }
+        if (generation !== identityGeneration.current || !isCurrentAuthTransition(transition)) return false;
         resetCsrfCookie();
         clearDashboardCachesForUser(previousUserId);
         setAuthSessionUserId(null);
         setUser(null);
         setSessionExpired(false);
+        publishAuthTransitionCommitted();
         return true;
     }, []);
 
@@ -146,11 +180,12 @@ export function AuthProvider({ children }) {
         isAuthenticated: Boolean(user),
         sessionExpired,
         login,
+        acceptGoogleLogin,
         register,
         logout,
         refreshUser,
         consumeRedirectPath,
-    }), [user, loading, sessionExpired, login, register, logout, refreshUser]);
+    }), [user, loading, sessionExpired, login, acceptGoogleLogin, register, logout, refreshUser]);
 
     return (
         <AuthContext.Provider value={value}>

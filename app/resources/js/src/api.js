@@ -11,6 +11,7 @@ import { getTraceparent } from './telemetry/lidoTelemetry';
 import { showToast } from './toast';
 import { appUrl } from './appBase';
 import { getAuthSessionContext, getAuthSessionUserId, isCurrentAuthSessionUserId } from './auth/sessionContext';
+import { getAuthSessionSelector } from './auth/transition';
 
 const api = axios.create({
     headers: {
@@ -39,6 +40,11 @@ function shouldAttachProfileHeader(url, method) {
 api.interceptors.request.use((config) => {
     config.baseURL = appUrl('/api');
     config.headers['X-Stox-Auth-Context'] = getAuthSessionContext();
+    // A transition advances from the currently selected session. Before the
+    // first transition this remains the legacy cookie; later transitions use
+    // the prior generation, then the client bootstraps CSRF on the new alias.
+    const selector = config.skipAuthSessionSelector ? null : getAuthSessionSelector();
+    if (selector) config.headers['X-Stox-Session-Selector'] = selector;
 
     const csrf = getCsrfToken();
     if (csrf) {

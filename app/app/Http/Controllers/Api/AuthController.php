@@ -8,6 +8,7 @@ use App\Services\AuthAuditService;
 use App\Services\PortfolioProfileService;
 use App\Services\SessionManagementService;
 use App\Services\UserInviteService;
+use App\Services\AuthTransitionService;
 use App\Telemetry\LidoTelemetry;
 use App\Telemetry\LidoTelemetryCatalog;
 use Illuminate\Http\JsonResponse;
@@ -22,10 +23,17 @@ class AuthController extends Controller
         protected SessionManagementService $sessions,
         protected UserInviteService $invites,
         protected PortfolioProfileService $portfolios,
+        protected AuthTransitionService $transitions,
     ) {}
+
+    public function beginTransition(Request $request): JsonResponse
+    {
+        return response()->json($this->transitions->advance($request));
+    }
 
     public function login(Request $request): JsonResponse
     {
+        $this->transitions->assertCurrent($request);
         $validated = $request->validate([
             'email' => ['required', 'email'],
             'password' => ['required', 'string'],
@@ -70,8 +78,15 @@ class AuthController extends Controller
             Auth::shouldUse('web');
             return response()->json(['message' => 'Use the matching sign-in context for this account.'], 403);
         }
+        if ($request->header('X-Stox-Session-Selector') !== null) {
+            app(\App\Services\LegacyAuthCredentialMigration::class)->migrateSuccessfulLogin(
+                $request, $request->session()->getId(), (int) $user->getAuthIdentifier(),
+            );
+        }
         $request->session()->put('logged_in_at', now()->timestamp);
         $request->session()->regenerate();
+        Auth::guard('web')->bindRememberCredentialToCurrentSession($request->session()->getId());
+        $this->transitions->stampSession($request);
 
         $this->authAudit->logLoginSuccess($user, $request);
         app(LidoTelemetry::class)->recordBusinessEvent(LidoTelemetryCatalog::BUSINESS_AUTH_LOGIN_SUCCEEDED, [
@@ -85,7 +100,13 @@ class AuthController extends Controller
 
     public function logout(Request $request): JsonResponse
     {
+        $this->transitions->activate($request);
         $user = Auth::guard('web')->user() ?? $request->user();
+        app(\App\Services\LegacyAuthCredentialMigration::class)
+            ->retireLogoutCredentials(
+                $request, $request->session()->getId(), $user?->id,
+                $request->header('X-Stox-Session-Selector') !== null,
+            );
         if ($user) {
             $this->authAudit->logLogout($user, $request, 'current');
         }
@@ -112,8 +133,19 @@ class AuthController extends Controller
             $user = null;
         }
 
+        // Preserve the original guest probe for legacy/native clients. The
+        // versioned selector opts into the stricter transition contract used
+        // by the modern browser: a missing or wrong-role principal is 401.
+        if ($user === null) {
+            if ($request->header('X-Stox-Session-Selector') === null) {
+                return response()->json(['user' => null]);
+            }
+
+            return response()->json(['message' => 'Unauthenticated.', 'user' => null], 401);
+        }
+
         return response()->json([
-            'user' => $user ? $this->userPayload($user) : null,
+            'user' => $this->userPayload($user),
         ]);
     }
 

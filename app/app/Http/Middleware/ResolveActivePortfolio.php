@@ -16,6 +16,14 @@ class ResolveActivePortfolio
 
     public function handle(Request $request, Closure $next): Response
     {
+        // Account identity management is independent of investor portfolio
+        // state. These routes also support administrator sessions.
+        if ($request->is('api/auth/transition', 'api/auth/google/challenge', 'api/auth/google/identity', 'api/auth/google/link')) {
+            $request->attributes->set('active_portfolio', null);
+
+            return $next($request);
+        }
+
         $user = $request->user();
 
         if ($user === null) {

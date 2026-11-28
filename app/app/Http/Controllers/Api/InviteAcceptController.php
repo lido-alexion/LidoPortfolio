@@ -68,6 +68,7 @@ class InviteAcceptController extends Controller
         Auth::shouldUse('web');
         $request->session()->put('logged_in_at', now()->timestamp);
         $request->session()->regenerate();
+        Auth::guard('web')->bindRememberCredentialToCurrentSession($request->session()->getId());
 
         $this->authAudit->logLoginSuccess($user, $request);
 

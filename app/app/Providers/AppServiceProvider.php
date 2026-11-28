@@ -49,6 +49,24 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
+        if (config('app.env') === 'testing' && env('STOX_AUTH_E2E_GOOGLE_FIXTURE') === 'true') {
+            $this->app->bind(\App\Services\GoogleOidcVerifier::class, function () {
+                return new class extends \App\Services\GoogleOidcVerifier {
+                    public function verify(string $token, string $expectedNonce): array
+                    {
+                        if (! hash_equals('synthetic-google-token-418', $token)) {
+                            throw new \RuntimeException('Unknown synthetic Google fixture token.');
+                        }
+                        return [
+                            'sub' => 'fixture-google-investor-a',
+                            'email' => 'investor-a@auth-e2e.example.test',
+                            'email_verified' => true,
+                            'nonce' => $expectedNonce,
+                        ];
+                    }
+                };
+            });
+        }
         \Illuminate\Support\Facades\Auth::extend('contextual-session', function ($app, string $name, array $config) {
             $guard = new \App\Auth\ContextualSessionGuard(
                 $name,
@@ -168,6 +186,10 @@ class AppServiceProvider extends ServiceProvider
 
         RateLimiter::for('login', function (Request $request) {
             return Limit::perMinute(10)->by($request->ip());
+        });
+
+        RateLimiter::for('auth-transition', function (Request $request) {
+            return Limit::perMinute(20)->by($request->ip());
         });
 
         RateLimiter::for('access-request', function (Request $request) {

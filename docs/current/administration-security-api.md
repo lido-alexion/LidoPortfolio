@@ -18,7 +18,9 @@ Browser authentication proves a current interactive session; token authenticatio
 
 ## 3. Login And Logout Lifecycle
 
-The browser obtains CSRF state, submits credentials to `/api/auth/login`, is subject to login throttling, receives a server-side session, and confirms identity through `/api/auth/me`. Login records the role and security capabilities relevant to the session, including TOTP status.
+The browser obtains CSRF state, submits credentials to `/api/auth/login`, is subject to login throttling, receives a server-side session, and confirms identity through `/api/auth/me`. The endpoint returns HTTP 200 with the user for a valid session and HTTP 401 with `user: null` for a missing or wrong-context session. Login records the role and security capabilities relevant to the session, including TOTP status.
+
+Optional Google sign-in uses Google Identity Services ID-token credentials, not Gmail/Drive scopes. It remains disabled unless `GOOGLE_OIDC_ENABLED=true`, a client ID is set, and the application URL is HTTPS. The server creates a short-lived session nonce, validates the RS256 signature against Google's cached public keys, and checks issuer, audience, expiry, issue time, nonce, immutable subject, and verified email. No local account is created from a Google claim. A first-time email match requires the existing StoX password before the provider subject is transactionally attached; later sign-ins resolve only by issuer and subject. Admin/investor context must match the matched user's existing role. Linking and unlinking require password reauthentication and are security-audited. The account's native password remains the recovery method when Google is unlinked.
 
 Logout invalidates the current authenticated session and clears relevant browser session/auth state. The frontend must not retain an authority claim after logout; cached UI data is not an authorization source.
 

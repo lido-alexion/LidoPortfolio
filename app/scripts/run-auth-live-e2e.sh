@@ -27,7 +27,7 @@ cd "$app_root"
 cat >"$temp_root/auth-e2e.env" <<'ENV'
 APP_ENV=testing
 APP_KEY=base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
-APP_URL=http://127.0.0.1:4178
+APP_URL=https://stox.test
 DB_CONNECTION=sqlite
 SESSION_DRIVER=database
 CACHE_STORE=array
@@ -35,7 +35,10 @@ ENV
 export LIDO_ENV_PATH="$temp_root/auth-e2e.env"
 export APP_ENV=testing
 export APP_KEY='base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA='
-export APP_URL='http://127.0.0.1:4178'
+export APP_URL='https://stox.test'
+export GOOGLE_OIDC_ENABLED=true
+export GOOGLE_OIDC_CLIENT_ID='synthetic-client-418.apps.example.test'
+export STOX_AUTH_E2E_GOOGLE_FIXTURE=true
 auth_e2e_api_port="${STOX_AUTH_E2E_PORT:-8001}"
 export STOX_AUTH_E2E_API="http://127.0.0.1:${auth_e2e_api_port}"
 export APP_DEBUG=false

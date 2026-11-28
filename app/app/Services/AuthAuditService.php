@@ -40,6 +40,17 @@ class AuthAuditService
         ]);
     }
 
+    public function logGoogleIdentity(User $user, Request $request, string $action): void
+    {
+        $this->logger->security('info', 'Google identity '.$action, [
+            'user_id' => $user->id,
+            'email' => $this->maskEmail($user->email),
+            'action' => $action,
+            'ip_address' => $request->ip(),
+            'auth_context' => $request->attributes->get('auth_session_context'),
+        ]);
+    }
+
     /**
      * Record FEAT-012 administrative session revocation without persisting a
      * reusable session identifier or any authentication secret.

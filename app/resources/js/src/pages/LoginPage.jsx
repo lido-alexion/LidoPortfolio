@@ -1,19 +1,29 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Link, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../context/AuthContext';
 import { saveRedirectPath } from '../auth/redirect';
 import { appUrl } from '../appBase';
-import { getApiErrorMessage } from '../api';
+import api, { getApiErrorMessage } from '../api';
 import { getAuthSessionContext } from '../auth/sessionContext';
+import { ensureCsrfCookie } from '../auth/csrf';
+import { beginAuthTransition, noteAuthTransition, isCurrentAuthTransition } from '../auth/transition';
 
 export default function LoginPage() {
-    const { login, sessionExpired, consumeRedirectPath } = useAuth();
+    const { login, acceptGoogleLogin, sessionExpired, consumeRedirectPath } = useAuth();
     const adminContext = getAuthSessionContext() === 'admin';
     const navigate = useNavigate();
     const { pathname, search } = useLocation();
     const [form, setForm] = useState({ email: '', password: '', remember: true });
     const [message, setMessage] = useState('');
     const [submitting, setSubmitting] = useState(false);
+    const [googleEnabled, setGoogleEnabled] = useState(false);
+    const [googleMessage, setGoogleMessage] = useState('');
+    const googleButton = useRef(null);
+    const cancelGoogleBootstrap = useRef(null);
+    const passwordRef = useRef('');
+    const rememberRef = useRef(form.remember);
+    passwordRef.current = form.password;
+    rememberRef.current = form.remember;
 
     useEffect(() => {
         const query = new URLSearchParams(search || '');
@@ -33,17 +43,100 @@ export default function LoginPage() {
         }
     }, [pathname, search]);
 
+    useEffect(() => {
+        let cancelled = false;
+        const cancelBootstrap = () => { cancelled = true; };
+        cancelGoogleBootstrap.current = cancelBootstrap;
+        const configureButton = (data) => {
+            if (cancelled || !isCurrentAuthTransition(data) || !googleButton.current || !window.google?.accounts?.id) return;
+            window.google.accounts.id.initialize({
+                client_id: data.client_id,
+                nonce: data.nonce,
+                callback: async ({ credential }) => {
+                    if (cancelled) return;
+                    setGoogleMessage('');
+                    try {
+                        await ensureCsrfCookie({ force: true, transition: true });
+                        if (cancelled || !isCurrentAuthTransition(data)) return;
+                        const response = await api.post('/auth/google/login', { credential, challenge_id: data.challenge_id, password: passwordRef.current || undefined, remember: rememberRef.current, ...data });
+                        // A GIS callback can outlive this route (or its challenge
+                        // can be replaced by a later render). Never let that
+                        // response authenticate an unmounted/stale login page.
+                        if (cancelled || !isCurrentAuthTransition(data)) return;
+                        acceptGoogleLogin(response.data.user);
+                        navigate(consumeRedirectPath() || '/');
+                    } catch (error) {
+                        if (cancelled) return;
+                        setGoogleMessage(error?.response?.data?.message || getApiErrorMessage(error, 'Google sign-in failed.'));
+                        if (!isCurrentAuthTransition(data)) return;
+                        // A presented credential consumes its nonce. Prepare a fresh button for retry.
+                        try {
+                            const retry = await api.post('/auth/google/challenge', { ...data });
+                            if (!cancelled && retry.data.enabled && googleButton.current) {
+                                noteAuthTransition(retry.data);
+                                googleButton.current.innerHTML = '';
+                                configureButton(retry.data);
+                            }
+                        } catch { /* The visible error remains; a page refresh obtains a new challenge. */ }
+                    }
+                },
+            });
+            googleButton.current.innerHTML = '';
+            window.google.accounts.id.renderButton(googleButton.current, { theme: 'outline', size: 'large', width: 300, text: 'signin_with' });
+        };
+        (async () => {
+            const config = await api.get('/auth/google/config', { skipAuthSessionSelector: true });
+            if (cancelled || !config.data.enabled) return null;
+            await ensureCsrfCookie({ force: true });
+            if (cancelled) return;
+            const transition = await beginAuthTransition();
+            await ensureCsrfCookie({ force: true, transition: true });
+            if (cancelled) return;
+            return api.post('/auth/google/challenge', { ...transition });
+        })().then(async ({ data } = {}) => {
+            if (!data) return;
+            if (cancelled || !data.enabled) return;
+            noteAuthTransition(data);
+            if (!isCurrentAuthTransition(data)) return;
+            setGoogleEnabled(true);
+            if (!window.google?.accounts?.id) {
+                await new Promise((resolve, reject) => {
+                    const existing = document.querySelector('script[data-google-identity]');
+                    if (existing) { existing.addEventListener('load', resolve, { once: true }); existing.addEventListener('error', reject, { once: true }); return; }
+                    const script = document.createElement('script');
+                    script.src = 'https://accounts.google.com/gsi/client';
+                    script.async = true;
+                    script.defer = true;
+                    script.dataset.googleIdentity = 'true';
+                    script.onload = resolve;
+                    script.onerror = reject;
+                    document.head.appendChild(script);
+                });
+            }
+            configureButton(data);
+        }).catch(() => { if (!cancelled) setGoogleEnabled(false); });
+        return () => {
+            cancelBootstrap();
+            if (cancelGoogleBootstrap.current === cancelBootstrap) cancelGoogleBootstrap.current = null;
+        };
+    }, [acceptGoogleLogin, consumeRedirectPath, navigate]);
+
     const submit = async (e) => {
         e.preventDefault();
+        // A guest Google challenge starts its own auth transition. If its
+        // asynchronous CSRF bootstrap is still pending, let the explicit
+        // native sign-in own the next generation instead of allowing that
+        // background work to supersede the user's submitted login.
+        cancelGoogleBootstrap.current?.();
         setMessage('');
         setSubmitting(true);
         try {
-            await login({
+            const authenticatedUser = await login({
                 email: form.email,
                 password: form.password,
                 remember: form.remember,
             });
-            navigate(consumeRedirectPath() || '/');
+            if (authenticatedUser) navigate(consumeRedirectPath() || '/');
         } catch (error) {
             const data = error?.response?.data;
             if (data?.invite_setup_required) {
@@ -114,6 +207,11 @@ export default function LoginPage() {
                         {submitting ? 'Please wait…' : 'Login'}
                     </button>
                 </form>
+                <div className={`mt-3 text-center${googleEnabled ? '' : ' d-none'}`}>
+                    <div ref={googleButton} className="d-flex justify-content-center" />
+                    <p className="form-text mb-0">For first-time linking, enter your StoX password above.</p>
+                    {googleMessage && <div className="alert alert-danger py-2 mt-2" role="alert">{googleMessage}</div>}
+                </div>
                 <p className="text-muted small mt-3 mb-0 text-center">
                     New accounts are invite-only.
                     <Link to="/request-account" className="ms-1">Request an account</Link>

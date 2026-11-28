@@ -1,6 +1,7 @@
 import axios from 'axios';
 import { appUrl } from '../appBase';
 import { getAuthSessionContext } from './sessionContext';
+import { getAuthSessionSelector } from './transition';
 
 let csrfReady = false;
 let csrfTokenMemory = null;
@@ -47,10 +48,14 @@ async function waitForCsrfToken(maxAttempts = 20, delayMs = 50) {
     return null;
 }
 
-async function fetchPlainCsrfToken() {
+async function fetchPlainCsrfToken({ transition = false } = {}) {
+    const headers = { Accept: 'application/json', 'X-Stox-Auth-Context': getAuthSessionContext() };
+    const selector = isStoredLeaseExpired() ? null : getAuthSessionSelector();
+    if (selector) headers['X-Stox-Session-Selector'] = selector;
+    if (transition) headers['X-Stox-Session-Mode'] = 'transition';
     const response = await axios.get(appUrl('/api/auth/csrf-token'), {
         withCredentials: true,
-        headers: { Accept: 'application/json', 'X-Stox-Auth-Context': getAuthSessionContext() },
+        headers,
     });
     const token = response?.data?.token;
     if (!token || typeof token !== 'string') {
@@ -88,7 +93,7 @@ export function readCsrfToken() {
  * Prime Laravel Sanctum CSRF cookie before state-changing requests.
  * @param {{ force?: boolean }} options - force=true always refetches (use before login/register).
  */
-export async function ensureCsrfCookie({ force = false } = {}) {
+export async function ensureCsrfCookie({ force = false, transition = false } = {}) {
     if (!force && csrfReady && csrfTokenMemory && csrfTokenSource === 'plain') {
         return;
     }
@@ -102,16 +107,20 @@ export async function ensureCsrfCookie({ force = false } = {}) {
     }
 
     const sanctumUrl = appUrl('/sanctum/csrf-cookie');
+    const csrfHeaders = { Accept: 'application/json', 'X-Stox-Auth-Context': getAuthSessionContext() };
+    const selector = isStoredLeaseExpired() ? null : getAuthSessionSelector();
+    if (selector) csrfHeaders['X-Stox-Session-Selector'] = selector;
+    if (transition) csrfHeaders['X-Stox-Session-Mode'] = 'transition';
 
     await axios.get(sanctumUrl, {
         withCredentials: true,
-        headers: { Accept: 'application/json', 'X-Stox-Auth-Context': getAuthSessionContext() },
+        headers: csrfHeaders,
     });
 
     // Always read the session token from the API after sanctum. Mobile browsers can
     // still expose a stale XSRF-TOKEN at path / alongside the fresh /portfolio cookie.
     try {
-        await fetchPlainCsrfToken();
+        await fetchPlainCsrfToken({ transition });
     } catch (error) {
         const token = await waitForCsrfToken();
         if (!token) {
@@ -128,4 +137,14 @@ export function resetCsrfCookie() {
     csrfReady = false;
     csrfTokenMemory = null;
     csrfTokenSource = null;
+}
+
+function isStoredLeaseExpired() {
+    try {
+        const role = getAuthSessionContext();
+        const lease = JSON.parse(localStorage.getItem(`stox_auth_transition_lease_${role}`) || 'null');
+        return !Number.isSafeInteger(lease?.expires) || lease.expires <= Math.floor(Date.now() / 1000);
+    } catch {
+        return true;
+    }
 }
