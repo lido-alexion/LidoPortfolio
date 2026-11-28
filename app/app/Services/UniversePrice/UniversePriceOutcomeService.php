@@ -107,7 +107,7 @@ class UniversePriceOutcomeService
                         $failureStage = 'receipt_validation';
                         $reason = 'invalid_retry_after';
                     }
-                } elseif (is_array($file) && ($file['status'] ?? null) === 'identity_conflict' && ! $hasPrice) {
+                } elseif (is_array($file) && ($file['status'] ?? null) === 'identity_conflict') {
                     $outcome = 'systemic_error';
                     $failureStage = 'identity_validation';
                     $reason = 'identity_conflict';
