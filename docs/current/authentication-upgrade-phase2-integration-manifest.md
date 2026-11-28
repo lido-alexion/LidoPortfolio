@@ -1,5 +1,10 @@
 # #418 Phase 2 selective reconciliation manifest
 
+> Combined release note: the current #418 candidate includes four additive
+> migrations: `google_identities`, `google_oidc_challenges`,
+> `auth_transition_generations`, and `auth_remember_credentials`. Exact-candidate
+> migration gates and current backup/recovery evidence remain release prerequisites.
+
 Reconciliation date: 2026-11-28. Authoritative target base: `8ddd82ce7c033837867f37f314a2af4b72ff1a02`. Phase 2 source: `/home/nitty/stox-auth-418-google-20261126` at `c32569c9256db3089881e39bfa8e12252ce86ace`, with uncommitted changes. Source was read only. No source checkout, PR #420, remote, master, or other worktree was changed.
 
 ## Reconciliation method
@@ -27,6 +32,48 @@ Used the source working-tree diff and its integration inventory as change eviden
 - `git diff --check`: passed.
 
 Google remains disabled outside isolated fake-provider tests. No production environment, data, services, configuration, secrets, real accounts, trading action or provider call was used. No push, PR, deploy, or remote/master update was performed. Supervisor must independently review and run the combined exact-target browser verification and applicable hosted CI gates before considering acceptance.
+
+## Release-readiness and offline cache review — candidate `5ca3f769b4fbb35d8453187ac266716e83990bb9`
+
+- Corrected the release runbook's obsolete no-migration statement. Its application
+  rollback now explicitly retains the additive schema and data; it does not run
+  `down` migrations or restore a database.
+- The supplied current-host allowlisted metadata is: cache driver `database`,
+  session driver `database`, cache table `cache`, configured `lock_table` null.
+  These values establish configured metadata only. They do not establish live
+  table existence/accessibility, a framework-default lock table, or shared values
+  and atomic locks across workers. The repository's configured `failover` store
+  is not the default and is not evidence of an application fallback.
+- Offline code review found Google challenge state stored in
+  `google_oidc_challenges` and claimed by a conditional atomic database delete;
+  auth transition generations also use the database. Google JWKS use the Laravel
+  cache API (`remember`/`forget`), whose effective driver metadata is database.
+  Other app services use default cache values and locks. No reviewed code or
+  synthetic tests establish production cross-worker cache behavior or live cache
+  table/lock-table status. The reviewed feature tests model concurrent challenge
+  claims against the test database; they are not production cache tests.
+- AUD-009's provider weekly whole-VPS backup schedule and historical owner
+  acceptance remain historical evidence only. They are not current StoX database
+  backup evidence and do not prove recovery of the pre-migration database.
+  Required before migration release: supervisor obtains current, authorized,
+  non-secret evidence of the database recovery mechanism and coverage. Do not
+  create a backup or query production as part of this review.
+- Safe, non-mutating follow-up: supervisor/operator supplies allowlisted runtime
+  configuration metadata and read-only platform evidence for database/cache table
+  readiness and worker topology, without credentials, raw environment dumps, or
+  production queries by this reviewer. If policy permits a later operator-led
+  check, record only approved metadata and worker/cache capability results; do
+  not run a live auth/cache probe. If cross-worker atomic locks/shared values
+  cannot be evidenced safely, treat that as a genuine deployment blocker and
+  keep Google disabled. Google remains disabled by default.
+- Safe-account acceptance remains required after exact-SHA hosted gates,
+  prerequisites, deployment, and health verification. Use designated safe
+  investor/admin accounts; verify tab-local portfolio selection, role boundaries,
+  simultaneous independent contexts, and independent logout. Exercise reads only
+  unless a reversible fixture write has explicit approval. Do not use customer
+  identities or connect a real broker.
+- Exact-candidate browser acceptance and hosted CI remain supervisor gates; prior
+  candidate checks cited above do not satisfy them.
 
 ## Combined acceptance follow-up — 2026-11-28
 

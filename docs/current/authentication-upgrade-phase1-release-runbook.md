@@ -16,17 +16,33 @@ release workflow.
   guard key. A prior release does not recognize that administrator session; an
   administrator may need to sign in again after rollback. This does not invalidate
   the investor cookie.
-- The session database schema is unchanged by this authentication upgrade. Do not
-  roll back or truncate session rows as part of application rollback.
+- This combined candidate adds four additive authentication migrations:
+  `google_identities`, `google_oidc_challenges`, `auth_transition_generations`,
+  and `auth_remember_credentials`. The session database schema itself is
+  unchanged. Do not roll back or truncate session rows as part of application
+  rollback.
 - New Kite login states require the one-time shared-cache replay key. A callback URL
   started before upgrade that lacks this key fails closed; restart Kite login after
   upgrade. Callback ownership remains the initiating StoX user. A successful
   reconnect for that same StoX user replaces the saved broker account ID and access
   token with the account returned by Kite. There is no separate broker-account
   switching approval flow in this scope.
-- Deploy only when the production cache supports atomic locks and shared values
-  across application workers. The hosted tests do not prove that production
-  configuration.
+- A current-host preflight supplied for this review establishes only the
+  allowlisted effective metadata: cache driver `database`, session driver
+  `database`, cache table `cache`, and configured cache `lock_table` null. This
+  does not establish that `cache` or the framework's default lock table exists,
+  is accessible, or is shared by every application worker. It also does not
+  prove cross-worker atomic locks or shared cache values. The code has no
+  application fallback that proves those properties; the database cache store
+  is configured as default, while its configured failover store is not the
+  default. Hosted and local tests do not prove production behavior.
+- AUD-009 records historical provider weekly whole-VPS backup arrangements and
+  owner acceptance without a destructive restore drill. That historical
+  acceptance is not current backup evidence and does not establish a current
+  StoX database backup or recoverability of the pre-migration database.
+  Before any migration release, the supervisor must obtain current, authorized,
+  non-secret evidence for the applicable database backup/recovery procedure and
+  coverage of the pre-migration database. Do not create a backup as part of this runbook review.
 
 ## Release preflight and safe-account smoke
 
@@ -34,7 +50,10 @@ The supervisor should retain the exact release SHA and successful hosted
 `./scripts/verify-ci.sh --backend` and `./scripts/verify-ci.sh --frontend` results,
 including browser evidence, before scheduling the existing deployment workflow.
 Confirm the target is the exact verified `master` SHA and that the previous release
-directory remains available. No database migration is expected for this change.
+directory remains available. The release includes the four additive migrations
+listed above; establish current backup/recovery evidence and verify exact-SHA
+hosted migration gates before scheduling the workflow. Do not infer that provider
+weekly backups satisfy the migration recovery prerequisite.
 
 After the workflow activates the release and its exact-SHA health check passes, use
 only designated safe test accounts with no funded/live broker connection or
@@ -77,8 +96,12 @@ release ID obtained from deployment evidence:
 ~/.stoxla-deploy/stoxla-rollback-release.sh <previous-release-id>
 ```
 
-Do not hand-edit the symlink, run migrations down, clear session rows, or restore
-database backups for this application-only rollback. If the helper refuses because
+This is an application-only rollback: retain the four additive schema changes and
+their data. Do not hand-edit the symlink, run migrations down, clear session rows,
+or restore database backups as part of this rollback. If a migration itself has
+caused a database integrity issue, stop and escalate through the separately
+approved database recovery process; do not treat that as application rollback.
+If the helper refuses because
 of service privileges, active acceptance work, missing target metadata, unsafe
 cached configuration, or failed health, preserve evidence and escalate through the
 supervisor rather than bypassing the guard. After rollback, confirm the health
