@@ -18,6 +18,17 @@ final class KiteCurrentAccountEvidence
     /** Returns metadata only; broker rows and financial values are deliberately discarded. */
     public function capture(BrokerConnection $connection): array
     {
+        return $this->captureInternal($connection, false)['report'];
+    }
+
+    /** @internal Raw rows are returned only to the transient operator comparison command. */
+    public function captureForCurrentQuantityComparison(BrokerConnection $connection): array
+    {
+        return $this->captureInternal($connection, true);
+    }
+
+    private function captureInternal(BrokerConnection $connection, bool $includeRows): array
+    {
         // Pin the exact caller-selected identity before refreshing, not the identity
         // of a potentially reassigned connection returned by the refresh.
         if ($connection->provider !== BrokerConnection::PROVIDER_KITE || ! $connection->isUsable()
@@ -75,7 +86,9 @@ final class KiteCurrentAccountEvidence
         }
         $holdings = $responses['/portfolio/holdings'];
         $positions = $responses['/portfolio/positions'];
-        if (! $this->validRows($holdings, ['instrument_token', 'exchange', 'tradingsymbol', 'quantity', 'average_price', 't1_quantity', 'used_quantity']) || ! $positions instanceof \stdClass
+        $holdingFields = ['instrument_token', 'exchange', 'tradingsymbol', 'quantity', 'average_price', 't1_quantity', 'used_quantity'];
+        if ($includeRows) $holdingFields[] = 'isin';
+        if (! $this->validRows($holdings, $holdingFields) || ! $positions instanceof \stdClass
             || ! property_exists($positions, 'net') || ! property_exists($positions, 'day')
             || ! $this->validRows($positions->net, ['instrument_token', 'exchange', 'tradingsymbol', 'product', 'quantity'])
             || ! $this->validRows($positions->day, ['instrument_token', 'exchange', 'tradingsymbol', 'product', 'quantity'])) {
@@ -100,7 +113,7 @@ final class KiteCurrentAccountEvidence
             throw new RuntimeException('observation_time_rejected');
         }
 
-        return [
+        $report = [
             'provider' => 'kite', 'account_bound' => true, 'session_stable' => true,
             'observation' => ['started_at_utc' => $started->format('Y-m-d\TH:i:s.u\Z'), 'ended_at_utc' => $ended->format('Y-m-d\TH:i:s.u\Z'), 'duration_ms' => $durationMs],
             'requested' => ['profile', 'holdings', 'positions_net', 'positions_day'],
@@ -112,6 +125,10 @@ final class KiteCurrentAccountEvidence
             ],
             'cash_comparable' => false,
             'claim' => 'current_account_observation_only; no settlement, payout, margin, historical coverage or acceptance asserted',
+        ];
+        return [
+            'report' => $report,
+            ...($includeRows ? ['holdings_rows' => $holdings, 'positions_net_rows' => $positions->net, 'positions_day_rows' => $positions->day] : []),
         ];
     }
 
