@@ -165,6 +165,42 @@ class ReadinessGateTests(unittest.TestCase):
         self.assertFalse(self.readiness(PR_DRAFT="true"))
         self.assertFalse(self.readiness(PR_ACTION="converted_to_draft"))
 
+    def test_draft_deferral_requires_valid_identity_and_preserves_expected_diagnostic(self):
+        draft_values = {
+            "PR_DRAFT": "true", "CURRENT_PR_DRAFT": "true", "BACKEND_RESULT": "skipped",
+            "FRONTEND_RESULT": "skipped",
+        }
+        values = {
+            "EVENT_NAME": "pull_request", "REF_NAME": "refs/pull/13/merge", "PR_ACTION": "opened",
+            "PR_NUMBER": "13", "GITHUB_REPOSITORY": "lido-alexion/LidoPortfolio",
+            "EVENT_HEAD_SHA": "b" * 40, "CURRENT_HEAD_SHA": "b" * 40,
+            "CURRENT_BASE_SHA": "c" * 40, "CURRENT_PR_NUMBER": "13", "CURRENT_PR_STATE": "open",
+            "CURRENT_BASE_REF": "master", "CURRENT_BASE_REPO": "lido-alexion/LidoPortfolio",
+            "CHECKED_OUT_PARENTS": "c" * 40 + " " + "b" * 40,
+            "WORKFLOW_SHA": SHA, "CANDIDATE_SHA": SHA, "CHECKED_OUT_SHA": SHA,
+            "CHANGES_RESULT": "success", "DEPLOYABLE": "true",
+            "BACKEND_APPLICABLE": "true", "FRONTEND_APPLICABLE": "true",
+            "VPS_HEALTH_APPLICABLE": "false", "CI_WATCHER_APPLICABLE": "false",
+            "BACKEND_RESULT": "success", "FRONTEND_RESULT": "success",
+            "VPS_HEALTH_RESULT": "skipped", "CI_WATCHER_RESULT": "skipped",
+            "AI_RUNTIME_RESULT": "success", "PACKAGE_RESULT": "skipped",
+        }
+        values.update(draft_values)
+        ok, message = readiness_allowed(values)
+        self.assertFalse(ok)
+        self.assertEqual(message, "draft pull requests cannot report readiness success")
+        for updates in ({"CURRENT_HEAD_SHA": "d" * 40}, {"CURRENT_BASE_SHA": "d" * 40},
+                        {"CURRENT_PR_NUMBER": "14"}, {"BACKEND_RESULT": "failure"},
+                        {"FRONTEND_RESULT": "cancelled"}, {"AI_RUNTIME_RESULT": "failure"},
+                        {"CHANGES_RESULT": "cancelled"},
+                        {"PR_ACTION": "ready_for_review", "PR_DRAFT": "true"},
+                        {"PR_ACTION": "converted_to_draft", "PR_DRAFT": "false"}):
+            with self.subTest(updates=updates):
+                bad = {**values, **updates}
+                passed, reason = readiness_allowed(bad)
+                self.assertFalse(passed)
+                self.assertNotEqual(reason, "draft pull requests cannot report readiness success")
+
     def test_opened_reopened_are_supported_and_manual_master_dispatch_is_supported(self):
         self.assertTrue(self.readiness(PR_ACTION="opened"))
         self.assertTrue(self.readiness(PR_ACTION="reopened"))
@@ -211,6 +247,14 @@ class ReadinessGateTests(unittest.TestCase):
         }
         self.assertFalse(readiness_allowed(master)[0])
         self.assertFalse(self.readiness(**{"AI_RUNTIME_RESULT": "cancelled"}))
+
+    def test_malformed_or_missing_matching_draft_and_repository_evidence_fail(self):
+        for draft in ("", "unknown", "False"):
+            with self.subTest(draft=draft):
+                self.assertFalse(self.readiness(PR_ACTION="synchronize", PR_DRAFT=draft, CURRENT_PR_DRAFT=draft))
+        for repo in ("", "invalid", "owner/repo/extra"):
+            with self.subTest(repo=repo):
+                self.assertFalse(self.readiness(GITHUB_REPOSITORY=repo, CURRENT_BASE_REPO=repo))
 
     def test_stale_action_and_untrusted_ref_fail(self):
         self.assertFalse(self.readiness(PR_ACTION="closed"))

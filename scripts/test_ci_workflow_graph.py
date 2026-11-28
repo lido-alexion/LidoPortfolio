@@ -71,9 +71,30 @@ class WorkflowGraphTests(unittest.TestCase):
         self.assertIn("github.event_name == 'pull_request'", JOBS["backend"]["if"])
         self.assertIn("github.event_name == 'pull_request'", JOBS["frontend"]["if"])
 
+    def test_draft_deferral_skips_only_deferred_scope_jobs_and_keeps_gate_diagnostic(self):
+        for job_id in ("backend", "frontend", "vps-health", "ci-followup-watcher"):
+            condition = JOBS[job_id]["if"]
+            self.assertIn("github.event.pull_request.draft == false", condition, job_id)
+        self.assertIn("github.event_name != 'pull_request'", JOBS["vps-health"]["if"])
+        self.assertIn("github.event_name != 'pull_request'", JOBS["ci-followup-watcher"]["if"])
+        self.assertNotIn("if", JOBS["ai-runtime"])
+        gate = (ROOT / "scripts/ci_release_contract.py").read_text()
+        watcher = (ROOT / "ops/ci-followup-watcher/watcher.py").read_text()
+        diagnostic = "draft pull requests cannot report readiness success"
+        self.assertEqual(gate.count(diagnostic), 1)
+        self.assertIn(diagnostic, watcher)
+        self.assertIn("Candidate readiness", watcher)
+
+    def test_ready_pr_and_master_still_require_applicable_canonical_checks(self):
+        for job_id in ("backend", "frontend", "vps-health", "ci-followup-watcher"):
+            condition = JOBS[job_id]["if"]
+            self.assertIn("github.event.pull_request.draft == false", condition, job_id)
+        gate = (ROOT / "scripts/ci_release_contract.py").read_text()
+        self.assertIn('expected = "success" if applicable == "true" else "skipped"', gate)
+
     def test_watcher_tests_use_exact_path_scope_and_gate_packaging(self):
         watcher = JOBS["ci-followup-watcher"]
-        self.assertEqual(watcher["if"], "needs.changes.outputs.ci_watcher == 'true'")
+        self.assertIn("needs.changes.outputs.ci_watcher == 'true'", watcher["if"])
         self.assertIn("python -m unittest discover -s tests -v",
                       "\n".join(step.get("run", "") for step in watcher["steps"]))
         change_detector = "\n".join(step.get("run", "") for step in JOBS["changes"]["steps"])
