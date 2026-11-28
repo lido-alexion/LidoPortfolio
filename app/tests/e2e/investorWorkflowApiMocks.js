@@ -185,6 +185,10 @@ export async function installInvestorWorkflowApiMocks(page, options = {}) {
         if (path.endsWith('/api/auth/csrf-token')) {
             return json(route, { token: 'e2e-csrf' });
         }
+        // Match the default disabled Google identity configuration in native-login journeys.
+        if (path.endsWith('/api/auth/google/config') && method === 'GET') {
+            return json(route, { enabled: false, client_id: null });
+        }
         if (path.endsWith('/api/auth/transition') && method === 'POST') {
             const context = request.headers()['x-stox-auth-context'] === 'admin' ? 'admin' : 'investor';
             const transitionId = request.postDataJSON()?.transition_id;
