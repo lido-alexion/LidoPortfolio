@@ -11,7 +11,7 @@
       "get": {
         "summary": "List durable identity conflicts, exact legacy samples and unresolved unattributed scopes",
         "responses": {
-          "200": { "description": "Quarantine records, legacy receipt summaries, incomplete scope markers and malformed-document status" },
+          "200": { "description": "Quarantine records with append-only resolution-event history and actors, legacy receipt summaries, incomplete scope markers and malformed-document status" },
           "401": { "description": "Unauthenticated" },
           "403": { "description": "Admin authorization required" }
         }

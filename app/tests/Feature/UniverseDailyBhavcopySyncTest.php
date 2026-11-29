@@ -826,6 +826,15 @@ class UniverseDailyBhavcopySyncTest extends TestCase
         $blocked = app(\App\Services\DataQualityGuardService::class)->blockedStockIdMap([$first->id, $second->id]);
         $this->assertArrayHasKey($first->id, $blocked);
         $this->assertArrayNotHasKey($second->id, $blocked, 'Truncation must not block unrelated exchange stocks.');
+
+        $setting->update(['setting_value' => json_encode(['entries' => [
+            'NSE:2026-11-27' => ['exchange' => 'NSE', 'date' => '2026-11-27', 'status' => 'identity_conflict',
+                'identity_conflicts' => 1, 'identity_conflict_samples' => [['stock_id' => (string) $first->id.'.5']],
+                'source_revision_sha256' => str_repeat('c', 64)],
+        ]], JSON_THROW_ON_ERROR)]);
+        $blocked = app(\App\Services\DataQualityGuardService::class)->blockedStockIdMap([$first->id, $second->id]);
+        $this->assertArrayNotHasKey($first->id, $blocked, 'Fractional identifiers must not be truncated into a fabricated stock match.');
+        $this->assertArrayNotHasKey($second->id, $blocked);
     }
 
     public function test_retry_deferred_network_receipt_does_not_become_identity_quarantine(): void

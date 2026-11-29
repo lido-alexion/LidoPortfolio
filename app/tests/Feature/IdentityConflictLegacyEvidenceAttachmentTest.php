@@ -189,8 +189,9 @@ class IdentityConflictLegacyEvidenceAttachmentTest extends TestCase
 
         [$csv, $rowSha] = $this->sourceCsv();
         $quarantine = $this->legacyQuarantine($stock, $csv);
-        $this->actingAs($evidenceAdmin)->post($this->url($quarantine), $this->attachmentPayload($csv, $rowSha))
-            ->assertCreated();
+        $attachmentResponse = $this->actingAs($evidenceAdmin)
+            ->post($this->url($quarantine), $this->attachmentPayload($csv, $rowSha))->assertCreated();
+        $evidenceReviewId = (int) $attachmentResponse->json('data.id');
         $resolveUrl = "/api/admin/identity-conflict-quarantines/{$quarantine->id}/resolve";
         $resolvePayload = ['resolution_type' => 'corporate_action', 'corporate_action_issue_id' => $issue->id,
             'factor_id' => $factor->id, 'review_note' => 'Independent review of approved identity transition and F042 repair.'];
@@ -230,10 +231,138 @@ class IdentityConflictLegacyEvidenceAttachmentTest extends TestCase
             'The existing single-Admin policy is supported while the separate resolution action remains attributable.');
         $proof = $quarantine->fresh()->resolution_evidence['proof'];
         $this->assertSame(1, $proof['completed_rows']);
-        $this->assertSame(1, (int) $proof['legacy_evidence_review_id']);
-        $this->assertNotEmpty($proof['legacy_evidence_package_sha256']);
-        $this->assertSame($evidenceAdmin->id, (int) DB::table('portfolio_identity_conflict_evidence_reviews')->value('reviewed_by'));
+        $evidenceReview = DB::table('portfolio_identity_conflict_evidence_reviews')
+            ->where('id', $evidenceReviewId)->where('quarantine_id', $quarantine->id)->firstOrFail();
+        $this->assertSame((int) $evidenceReview->id, (int) $proof['legacy_evidence_review_id'],
+            'Resolution proof must point to this quarantine’s actual persisted Admin evidence review.');
+        $this->assertSame($evidenceReview->package_sha256, $proof['legacy_evidence_package_sha256'],
+            'Resolution proof must bind the exact reviewed evidence package.');
+        $this->assertSame($quarantine->source_sha256, $evidenceReview->source_sha256,
+            'The retained evidence review must be bound to this quarantine source revision.');
+        $this->assertSame($evidenceAdmin->id, (int) $evidenceReview->reviewed_by);
         $this->assertNotNull($price->fresh());
+        app(\App\Services\DataQualityResolutionService::class)->rollbackCompletedRepair(
+            $issue, 'Test-only exact rollback after validating quarantine reactivation.', (int) $evidenceAdmin->id,
+        );
+        $this->assertNull($quarantine->fresh()->resolved_at, 'F042 repair rollback must reactivate the linked identity quarantine.');
+        $this->assertArrayHasKey($stock->id, app(DataQualityGuardService::class)->blockedStockIdMap([$stock->id]));
+        $this->assertSame(1, DB::table('portfolio_identity_conflict_resolution_events')->count(),
+            'The rollback reopens the quarantine without erasing its prior resolution event.');
+    }
+
+    public function test_corrected_source_resolution_binds_the_receipt_payload_and_stock_exchange_exactly(): void
+    {
+        $stock = $this->vglStock();
+        [$csv] = $this->sourceCsv();
+        $quarantine = $this->legacyQuarantine($stock, $csv);
+        $admin = $this->createAdminUser();
+        $correctedSha = str_repeat('d', 64);
+        $identity = ['symbol' => $stock->symbol, 'series' => $stock->series, 'isin' => $stock->isin];
+        $entry = ['exchange' => 'NSE', 'date' => '2026-11-27', 'status' => 'applied',
+            'source_revision_sha256' => $correctedSha, 'validated_identity_evidence' => [(string) $stock->id => $identity]];
+        $setting = Setting::query()->where('setting_key', 'universe_price_sync_bulk_receipts_v1')->firstOrFail();
+        $saveReceipt = function (array $value) use ($setting): void {
+            $setting->update(['setting_value' => json_encode(['entries' => ['NSE:2026-11-27' => $value]], JSON_THROW_ON_ERROR)]);
+        };
+        $url = "/api/admin/identity-conflict-quarantines/{$quarantine->id}/resolve";
+        $payload = ['resolution_type' => 'corrected_source', 'corrected_source_sha256' => $correctedSha,
+            'review_note' => 'Verified a distinct successful receipt for this stock and session.'];
+
+        $saveReceipt(array_merge($entry, ['exchange' => 'BSE']));
+        $this->actingAs($admin)->postJson($url, $payload)->assertUnprocessable();
+        $saveReceipt(array_merge($entry, ['date' => '2026-11-28']));
+        $this->actingAs($admin)->postJson($url, $payload)->assertUnprocessable();
+        $saveReceipt($entry);
+        $stock->update(['exchange' => 'BSE']);
+        $this->actingAs($admin)->postJson($url, $payload)->assertUnprocessable();
+        $stock->update(['exchange' => 'NSE']);
+        $this->actingAs($admin)->postJson($url, $payload)->assertOk();
+        $this->assertNotNull($quarantine->fresh()->resolved_at);
+        try {
+            (require database_path('migrations/2026_11_29_120003_create_identity_conflict_resolution_events.php'))->down();
+            $this->fail('Append-only resolution events must prevent destructive rollback.');
+        } catch (\RuntimeException $exception) {
+            $this->assertStringContainsString('append-only', $exception->getMessage());
+        }
+        DB::table('portfolio_identity_conflict_resolution_events')->delete();
+        (require database_path('migrations/2026_11_29_120003_create_identity_conflict_resolution_events.php'))->up();
+        $this->assertSame(1, DB::table('portfolio_identity_conflict_resolution_events')->count(),
+            'Upgrade migration backfills existing resolved quarantine records.');
+
+        $conflict = [$stock->id => ['reason' => 'conflicting_identity_or_rows', 'evidence' => [['observed' => ['isin' => 'INE273D01027']]]]];
+        app(\App\Services\IdentityConflictQuarantineService::class)->record('NSE', '2026-11-27', $quarantine->source_sha256, $conflict);
+        $this->assertNull($quarantine->fresh()->resolved_at, 'A reobserved exact conflict must reactivate the guard.');
+        $this->assertDatabaseCount('portfolio_identity_conflict_resolution_events', 1);
+        $this->actingAs($admin)->postJson($url, $payload)->assertOk();
+        $this->assertDatabaseCount('portfolio_identity_conflict_resolution_events', 2);
+        $this->assertSame([1, 2], DB::table('portfolio_identity_conflict_resolution_events')->where('quarantine_id', $quarantine->id)
+            ->orderBy('event_sequence')->pluck('event_sequence')->map(fn ($sequence) => (int) $sequence)->all());
+        app(\App\Services\IdentityConflictQuarantineService::class)->record('NSE', '2026-11-27', $quarantine->source_sha256, $conflict);
+        $this->assertNull($quarantine->fresh()->resolved_at);
+        $this->assertSame(2, DB::table('portfolio_identity_conflict_resolution_events')->count(),
+            'Reopening cannot overwrite or duplicate the immutable resolution history.');
+        $this->actingAs($admin)->getJson('/api/admin/identity-conflict-quarantines')->assertOk()
+            ->assertJsonCount(2, 'data.quarantines.0.resolution_events')
+            ->assertJsonPath('data.quarantines.0.resolution_events.0.resolved_by.id', $admin->id);
+    }
+
+    public function test_resolution_audit_refuses_incomplete_state_instead_of_silently_skipping_event(): void
+    {
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('incomplete identity quarantine resolution event');
+
+        app(\App\Services\IdentityConflictResolutionAuditService::class)->append((object) [
+            'id' => 1,
+            'resolved_at' => now(),
+            'resolved_by' => 1,
+            'resolution_type' => 'corrected_source',
+            'resolution_evidence' => null,
+        ]);
+    }
+
+    public function test_legacy_recovery_marks_noninteger_sample_incomplete_without_inventing_stock_id(): void
+    {
+        $stock = $this->createDataQualityStock('MALFORMED_LEGACY_ID');
+        $setting = Setting::query()->firstOrCreate(
+            ['setting_key' => 'universe_price_sync_bulk_receipts_v1'], ['setting_value' => '{}'],
+        );
+        $setting->update(['setting_value' => json_encode(['entries' => [
+            'NSE:2026-11-27' => ['exchange' => 'NSE', 'date' => '2026-11-27', 'status' => 'identity_conflict',
+                'identity_conflicts' => 1, 'identity_conflict_samples' => [['stock_id' => (string) $stock->id.'.5']],
+                'source_revision_sha256' => str_repeat('e', 64)],
+        ]], JSON_THROW_ON_ERROR)]);
+
+        (require database_path('migrations/2026_11_29_120001_create_identity_conflict_quarantines.php'))->up();
+
+        $this->assertDatabaseMissing('portfolio_identity_conflict_quarantines', [
+            'stock_id' => $stock->id, 'exchange' => 'NSE', 'session_date' => '2026-11-27',
+        ]);
+        $this->assertDatabaseHas('portfolio_identity_conflict_scopes', [
+            'exchange' => 'NSE', 'session_date' => '2026-11-27', 'source_sha256' => str_repeat('e', 64),
+            'state' => 'identity_inventory_incomplete',
+        ]);
+    }
+
+    public function test_malformed_legacy_identity_conflict_scope_is_preserved_without_stock_mapping(): void
+    {
+        $stock = $this->createDataQualityStock('UNSCOPED_LEGACY_ID');
+        $setting = Setting::query()->firstOrCreate(
+            ['setting_key' => 'universe_price_sync_bulk_receipts_v1'], ['setting_value' => '{}'],
+        );
+        $setting->update(['setting_value' => json_encode(['entries' => [
+            'NSE:bad-date' => ['exchange' => 'NSE', 'date' => 'not-a-date', 'status' => 'identity_conflict',
+                'identity_conflicts' => 1, 'identity_conflict_samples' => [['stock_id' => $stock->id]],
+                'source_revision_sha256' => str_repeat('f', 64)],
+            'OTHER:2026-11-27' => ['exchange' => 'OTHER', 'date' => '2026-11-27', 'status' => 'identity_conflict',
+                'identity_conflicts' => 1, 'identity_conflict_samples' => [['stock_id' => $stock->id]],
+                'source_revision_sha256' => str_repeat('a', 64)],
+        ]], JSON_THROW_ON_ERROR)]);
+
+        (require database_path('migrations/2026_11_29_120001_create_identity_conflict_quarantines.php'))->up();
+
+        $this->assertDatabaseMissing('portfolio_identity_conflict_quarantines', ['stock_id' => $stock->id]);
+        $this->assertSame(2, DB::table('portfolio_identity_conflict_scopes')
+            ->where('state', 'legacy_receipt_conflict_unscoped')->count());
     }
 
     public function test_retained_official_vgl_package_reproduces_exact_receipt_and_row_hashes_when_available(): void

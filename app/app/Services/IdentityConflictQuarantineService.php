@@ -27,7 +27,6 @@ class IdentityConflictQuarantineService
                 $prior = (clone $scope)->lockForUpdate()->first();
                 if ($prior !== null && $prior->resolved_at !== null) {
                     $priorEvidence = json_decode((string) $prior->identity_evidence, true) ?: [];
-                    $priorEvidence['prior_resolution'] = json_decode((string) $prior->resolution_evidence, true) ?: [];
                     $priorEvidence['reobserved_after_resolution_at'] = $now->toIso8601String();
                     $priorEvidence['reobserved_conflict'] = $item['evidence'] ?? [];
                     DB::table('portfolio_identity_conflict_quarantines')->where('id', $prior->id)->update([
@@ -72,10 +71,9 @@ class IdentityConflictQuarantineService
             $samples = $entry['identity_conflict_samples'] ?? null;
             if (! is_array($samples)) continue;
             foreach ($samples as $sample) {
-                if (! is_array($sample) || ! is_numeric($sample['stock_id'] ?? null)) {
-                    continue;
-                }
-                $id = (int) $sample['stock_id'];
+                if (! is_array($sample)) continue;
+                $id = $this->exactStockId($sample['stock_id'] ?? null);
+                if ($id === null) continue;
                 if (isset($ids[$id]) && ! $this->hasReviewedReceiptResolution($entry, $id)) $blocked[] = $id;
             }
         }
@@ -114,5 +112,13 @@ class IdentityConflictQuarantineService
         $scope = clone $query;
         return $query->whereNotNull('resolved_at')->exists()
             && ! $scope->whereNull('resolved_at')->exists();
+    }
+
+    private function exactStockId(mixed $value): ?int
+    {
+        if (is_int($value)) return $value > 0 ? $value : null;
+        if (! is_string($value) || preg_match('/\A[1-9][0-9]*\z/', $value) !== 1) return null;
+        $validated = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        return $validated === false ? null : $validated;
     }
 }

@@ -60,7 +60,13 @@ return new class extends Migration
                 'created_at' => now(), 'updated_at' => now(),
             ]);
         }
-        foreach ((array) ($document['entries'] ?? []) as $entry) {
+        $exactStockId = static function ($value): ?int {
+            if (is_int($value)) return $value > 0 ? $value : null;
+            if (! is_string($value) || preg_match('/\A[1-9][0-9]*\z/', $value) !== 1) return null;
+            $validated = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+            return $validated === false ? null : $validated;
+        };
+        foreach ((array) ($document['entries'] ?? []) as $receiptKey => $entry) {
             if (! is_array($entry) || ! is_numeric($entry['identity_conflicts'] ?? null)
                 || (int) $entry['identity_conflicts'] < 1
                 || (($entry['status'] ?? null) !== 'identity_conflict' && ($entry['failure_stage'] ?? null) !== 'identity_validation')) continue;
@@ -68,23 +74,49 @@ return new class extends Migration
             $session = (string) ($entry['date'] ?? '');
             $sha = (string) ($entry['source_revision_sha256'] ?? '');
             $validSha = preg_match('/\A[a-f0-9]{64}\z/', $sha) === 1;
-            if (! in_array($exchange, ['NSE', 'BSE'], true) || ! preg_match('/\A(\d{4})-(\d{2})-(\d{2})\z/', $session, $dateParts)
-                || ! checkdate((int) $dateParts[2], (int) $dateParts[3], (int) $dateParts[1])) continue;
+            $validExchange = in_array($exchange, ['NSE', 'BSE'], true);
+            $validSession = preg_match('/\A(\d{4})-(\d{2})-(\d{2})\z/', $session, $dateParts) === 1
+                && checkdate((int) $dateParts[2], (int) $dateParts[3], (int) $dateParts[1]);
+            if (! $validExchange || ! $validSession) {
+                // Keep malformed identity-conflict receipts visible even when
+                // their scope cannot safely be keyed to a stock row.
+                $scopeQuery = DB::table('portfolio_identity_conflict_scopes')->where('state', 'legacy_receipt_conflict_unscoped');
+                $validExchange ? $scopeQuery->where('exchange', $exchange) : $scopeQuery->whereNull('exchange');
+                $validSession ? $scopeQuery->where('session_date', $session) : $scopeQuery->whereNull('session_date');
+                $validSha ? $scopeQuery->where('source_sha256', $sha) : $scopeQuery->whereNull('source_sha256');
+                if (! $scopeQuery->exists()) {
+                    DB::table('portfolio_identity_conflict_scopes')->insert([
+                        'exchange' => $validExchange ? $exchange : null,
+                        'session_date' => $validSession ? $session : null,
+                        'source_sha256' => $validSha ? $sha : null,
+                        'state' => 'legacy_receipt_conflict_unscoped',
+                        'evidence' => json_encode(['migration' => 'receipt_recovery', 'receipt_entry_key' => (string) $receiptKey,
+                            'declared_exchange' => $exchange, 'declared_session' => $session,
+                            'declared_source_sha256' => $sha, 'declared_conflict_count' => (int) $entry['identity_conflicts'],
+                            'source_digest_status' => $validSha ? 'validated' : 'missing_or_invalid',
+                            'note' => 'Identity conflict was explicit, but malformed exchange/session prevents stock-level recovery.'], JSON_THROW_ON_ERROR),
+                        'created_at' => now(), 'updated_at' => now(),
+                    ]);
+                }
+                continue;
+            }
             $samples = $entry['identity_conflict_samples'] ?? null;
             $conservative = ! is_array($samples) || $samples === []
                 || ($entry['identity_conflict_samples_truncated'] ?? false) === true;
             if (! is_array($samples)) $samples = [];
             $candidateIds = [];
             foreach ($samples as $sample) {
-                if (is_array($sample) && is_numeric($sample['stock_id'] ?? null) && (int) $sample['stock_id'] > 0) {
-                    $candidateIds[] = (int) $sample['stock_id'];
-                }
+                $stockId = is_array($sample) ? $exactStockId($sample['stock_id'] ?? null) : null;
+                if ($stockId !== null) $candidateIds[] = $stockId;
             }
             $knownIds = DB::table('portfolio_stocks')->whereIn('id', array_values(array_unique($candidateIds)))
                 ->pluck('id')->map(fn ($id) => (int) $id)->all();
             $knownIdSet = array_fill_keys($knownIds, true);
-            $validSamples = array_values(array_filter($samples, fn ($sample) => is_array($sample)
-                && is_numeric($sample['stock_id'] ?? null) && isset($knownIdSet[(int) $sample['stock_id']])));
+            $validSamples = array_values(array_filter($samples, function ($sample) use ($knownIdSet, $exactStockId): bool {
+                if (! is_array($sample)) return false;
+                $stockId = $exactStockId($sample['stock_id'] ?? null);
+                return $stockId !== null && isset($knownIdSet[$stockId]);
+            }));
             if (count($validSamples) !== count($samples)) $conservative = true;
             if ($conservative) {
                 $scopeQuery = DB::table('portfolio_identity_conflict_scopes')->where('exchange', $exchange)->where('session_date', $session);

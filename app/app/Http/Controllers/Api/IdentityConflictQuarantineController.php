@@ -20,7 +20,7 @@ class IdentityConflictQuarantineController extends Controller
 
     public function index(): JsonResponse
     {
-        $rows = IdentityConflictQuarantine::query()->with(['stock', 'evidenceReviews.reviewer:id,name,email'])
+        $rows = IdentityConflictQuarantine::query()->with(['stock', 'evidenceReviews.reviewer:id,name,email', 'resolutionEvents'])
             ->orderByDesc('last_observed_at')->limit(500)->get();
         $raw = DB::table('portfolio_settings')->where('setting_key', 'universe_price_sync_bulk_receipts_v1')->value('setting_value');
         $doc = is_string($raw) ? json_decode($raw, true) : null;
@@ -41,7 +41,7 @@ class IdentityConflictQuarantineController extends Controller
                     || ($entry['identity_conflict_samples'] ?? []) === []
                     || ($entry['identity_conflict_samples_truncated'] ?? false) === true
                     || collect($entry['identity_conflict_samples'] ?? [])->contains(fn ($sample) => ! is_array($sample)
-                        || ! is_numeric($sample['stock_id'] ?? null)),
+                        || $this->exactStockId($sample['stock_id'] ?? null) === null),
             ];
         }
         $legacyScopes = DB::table('portfolio_identity_conflict_scopes')->orderByDesc('created_at')->limit(500)->get();
@@ -183,6 +183,7 @@ class IdentityConflictQuarantineController extends Controller
                 'resolution_evidence' => ['review_note' => trim($payload['review_note']), 'proof' => $proof,
                     'admin_id' => $adminId, 'reviewed_at' => now()->toIso8601String()],
             ])->save();
+            app(\App\Services\IdentityConflictResolutionAuditService::class)->append($row);
 
             return $row->fresh('stock');
         }, 3);
@@ -192,7 +193,9 @@ class IdentityConflictQuarantineController extends Controller
 
     private function correctedSourceProof(IdentityConflictQuarantine $row, string $sha): array
     {
-        if (hash_equals((string) $row->source_sha256, $sha)) {
+        if (! preg_match('/\A[a-f0-9]{64}\z/', $sha)
+            || ! preg_match('/\A[a-f0-9]{64}\z/', (string) $row->source_sha256)
+            || hash_equals((string) $row->source_sha256, $sha)) {
             throw ValidationException::withMessages(['corrected_source_sha256' => ['Corrected-source proof must identify a distinct source revision.']]);
         }
         $stock = Stock::query()->whereKey($row->stock_id)->firstOrFail();
@@ -201,7 +204,10 @@ class IdentityConflictQuarantineController extends Controller
         $entry = $doc['entries'][$row->exchange.':'.$row->session_date->toDateString()] ?? null;
         $identity = is_array($entry) ? ($entry['validated_identity_evidence'][(string) $row->stock_id]
             ?? $entry['validated_identity_evidence'][$row->stock_id] ?? null) : null;
-        if (! is_array($entry) || ! in_array(($entry['status'] ?? null), ['applied', 'receipt_cached'], true)
+        if (! is_array($entry) || ($entry['exchange'] ?? null) !== $row->exchange
+            || ($entry['date'] ?? null) !== $row->session_date->toDateString()
+            || strtoupper((string) $stock->exchange) !== strtoupper((string) $row->exchange)
+            || ! in_array(($entry['status'] ?? null), ['applied', 'receipt_cached'], true)
             || ! hash_equals($sha, (string) ($entry['source_revision_sha256'] ?? '')) || ! is_array($identity)) {
             throw ValidationException::withMessages(['corrected_source_sha256' => ['No exact successful receipt proves this stock/session and source revision.']]);
         }
@@ -210,6 +216,14 @@ class IdentityConflictQuarantineController extends Controller
 
         return ['source_sha256' => $sha, 'exchange' => $row->exchange, 'session_date' => $row->session_date->toDateString(),
             'stock_id' => (int) $row->stock_id, 'validated_identity' => $identity];
+    }
+
+    private function exactStockId(mixed $value): ?int
+    {
+        if (is_int($value)) return $value > 0 ? $value : null;
+        if (! is_string($value) || preg_match('/\A[1-9][0-9]*\z/', $value) !== 1) return null;
+        $validated = filter_var($value, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+        return $validated === false ? null : $validated;
     }
 
     private function corporateActionProof(IdentityConflictQuarantine $row, int $issueId, int $factorId, int $reviewingAdminId, \App\Services\LegacyIdentityEvidenceRecoveryService $recovery): array

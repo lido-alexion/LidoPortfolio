@@ -22,6 +22,12 @@ class IdentityConflictQuarantine extends Model
         return $this->hasMany(IdentityConflictEvidenceReview::class, 'quarantine_id')->orderBy('id');
     }
 
+    public function resolutionEvents(): HasMany
+    {
+        return $this->hasMany(IdentityConflictResolutionEvent::class, 'quarantine_id')
+            ->with('resolvedBy:id,name,email')->orderBy('event_sequence');
+    }
+
     protected function casts(): array
     {
         return ['session_date' => 'date', 'identity_evidence' => 'array', 'resolution_evidence' => 'array',
