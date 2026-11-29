@@ -20,6 +20,12 @@ test('production dashboard smoke inspects only status UI and never activates fin
     const source = await (await import('node:fs/promises')).readFile(script, 'utf8');
     assert.match(source, /pathname === '\/api\/v1\/broker\/status'/);
     assert.match(source, /fetch\('\/api\/v1\/admin\/vps-health'/);
+    assert.match(source, /'X-Stox-Auth-Context': authContext/);
+    assert.match(source, /'X-Stox-Session-Selector': selector/);
+    assert.match(source, /stox_auth_transition_generation_\$\{authContext\}/);
+    assert.match(source, /if \(authContext !== 'investor'[\s\S]*?return null;/);
+    assert.match(source, /if \(vpsHealthResponse !== 403\) throw new Error\(\)/);
+    assert.doesNotMatch(source, /vpsHealthResponse\s*===?\s*401/);
     assert.match(source, /vpsHealthResponse !== 403/);
     assert.match(source, /AUTHENTICATED_SMOKE_VPS_HEALTH/);
     assert.match(source, /\.lido-kite-header-control/);
