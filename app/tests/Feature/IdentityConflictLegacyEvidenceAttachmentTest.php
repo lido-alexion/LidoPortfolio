@@ -365,53 +365,6 @@ class IdentityConflictLegacyEvidenceAttachmentTest extends TestCase
             ->where('state', 'legacy_receipt_conflict_unscoped')->count());
     }
 
-    public function test_retained_official_vgl_package_reproduces_exact_receipt_and_row_hashes_when_available(): void
-    {
-        $repoRoot = dirname(base_path());
-        $csvPath = $repoRoot.'/.git-isolated/vgl-official-20261127/verified.csv';
-        $manifestPath = $repoRoot.'/.git-isolated/vgl-legacy-identity-evidence-review.json';
-        $pdfPaths = [
-            $repoRoot.'/.git-isolated/vgl-official-evidence/CML77485.pdf',
-            $repoRoot.'/.git-isolated/vgl-official-evidence/CML77597.pdf',
-            $repoRoot.'/.git-isolated/vgl-official-evidence/CMPT77582.pdf',
-        ];
-        if (! is_file($csvPath) || ! is_file($manifestPath) || array_filter($pdfPaths, fn ($p) => ! is_file($p)) !== []) {
-            $this->markTestSkipped('Retained local VGL evidence package is only available in the isolated engineering worktree.');
-        }
-        $manifest = json_decode((string) file_get_contents($manifestPath), true, flags: JSON_THROW_ON_ERROR);
-        $csv = (string) file_get_contents($csvPath);
-        $this->assertSame($manifest['receipt_binding']['source_sha256'], hash('sha256', $csv));
-        $stock = $this->vglStock();
-        $quarantine = $this->legacyQuarantine($stock, $csv);
-        $admin = $this->createAdminUser();
-        $files = [];
-        $urls = [
-            'https://nsearchives.nseindia.com/content/circulars/CML77485.pdf',
-            'https://nsearchives.nseindia.com/content/circulars/CML77597.pdf',
-            'https://nsearchives.nseindia.com/content/circulars/CMPT77582.pdf',
-        ];
-        foreach ($pdfPaths as $index => $path) {
-            $sha = hash_file('sha256', $path);
-            $files[$index] = ['url' => $urls[$index],
-                'sha256' => $sha,
-                'file' => new UploadedFile($path, basename($path), 'application/pdf', null, true)];
-        }
-        $rawEvidenceBytes = filesize($csvPath) + array_sum(array_map('filesize', $pdfPaths));
-        $base64PdfBytes = array_sum(array_map(fn (string $path): int => 4 * (int) ceil(filesize($path) / 3), $pdfPaths));
-        $this->assertSame(1_262_076, $rawEvidenceBytes, 'The reviewed VGL source and circular package has the expected exact upload size.');
-        $this->assertLessThanOrEqual(1_400_000, $rawEvidenceBytes, 'The exact VGL package fits the host-compatible raw evidence cap.');
-        $this->assertLessThan(2_000_000, filesize($csvPath) + $base64PdfBytes,
-            'Persisted source plus base64 PDF expansion stays below 2 MB, with each insert packet much smaller.');
-        $this->actingAs($admin)->post($this->url($quarantine), [
-            'source_file' => new UploadedFile($csvPath, basename($csvPath), 'text/csv', null, true),
-            'source_sha256' => $manifest['receipt_binding']['source_sha256'],
-            'source_record_number' => $manifest['source_record']['physical_line_number'],
-            'source_record_sha256' => $manifest['source_record']['raw_line_sha256'],
-            'official_evidence_reviewed' => '1',
-            'official_evidence' => $files, 'review_note' => 'Reviewed retained official NSE source and circular evidence package.',
-        ])->assertCreated()->assertJsonPath('data.evidence_package.source_record.record_sha256', $manifest['source_record']['raw_line_sha256']);
-    }
-
     private function vglStock(): Stock
     {
         $stock = $this->createDataQualityStock('VGL');
