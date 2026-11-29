@@ -169,7 +169,9 @@ final class KiteCurrentQuantityComparison
             if (isset($seen[$key])) throw new RuntimeException('broker_identity_ambiguous');
             $seen[$key] = true;
             $matches = $byIdentity[$key] ?? [];
-            if (count($matches) !== 1 || ! hash_equals($key, strtoupper(trim((string) $matches[0]->isin)))) throw new RuntimeException('broker_identity_unmapped');
+            if (count($matches) === 0) throw new RuntimeException('broker_catalog_match_missing');
+            if (count($matches) > 1) throw new RuntimeException('broker_catalog_match_ambiguous');
+            if (! hash_equals($key, strtoupper(trim((string) $matches[0]->isin)))) throw new RuntimeException('broker_identity_conflict');
             $stockExchange = strtoupper(trim((string) $matches[0]->exchange));
             $brokerExchange = strtoupper(trim($row->exchange));
             $stockSymbol = strtoupper(trim((string) $matches[0]->symbol));
