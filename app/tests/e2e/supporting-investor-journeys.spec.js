@@ -195,6 +195,15 @@ for (const viewport of VIEWPORTS) {
         let logoutAttempts = 0;
         await page.route('**/api/auth/me', route => route.fulfill({ status: signedIn ? 200 : 401, json: signedIn ? { user: TEST_USER } : { message: 'Unauthenticated.' } }));
         await page.route('**/api/auth/logout', route => {
+            const request = route.request();
+            const transition = request.postDataJSON();
+            expect(request.headers()['x-csrf-token']).toBe('e2e-csrf');
+            expect(transition).toMatchObject({
+                transition_generation: expect.any(Number),
+                transition_lease_expires: expect.any(Number),
+            });
+            expect(transition.transition_id).toMatch(/^[a-f0-9]{64}$/);
+            expect(transition.transition_lease_signature).toMatch(/^[a-f0-9]{64}$/);
             logoutAttempts++;
             if (logoutAttempts === 1) return route.fulfill({ status: 503, json: { message: 'Synthetic private server detail.' } });
             signedIn = false;

@@ -22,9 +22,21 @@ Base URL: `/api`
 
 Uses Laravel Sanctum SPA mode. Browser must send cookies (`credentials: include`). Call `GET /sanctum/csrf-cookie` before login.
 
-- `POST /auth/login` — body: `email`, `password`, optional `remember`. If email has a pending invite, returns `422` with `invite_setup_required: true` and `invite_token` (redirect user to `/invite/{token}`).
-- `POST /auth/logout` (session)
-- `GET /auth/me` (session) — includes `user.is_admin` (boolean) and `user.default_portfolio_id`
+Browser requests select a session with `X-Stox-Auth-Context: investor` or `X-Stox-Auth-Context: admin`. Omit it for the existing investor/native login context. The admin context uses its own HttpOnly session and remember-me cookies; role mismatch fails closed. Send the selected context on `/sanctum/csrf-cookie`, `/api/auth/csrf-token`, login, API calls, and logout. The SPA exposes the admin entry from Login as **Administrator sign-in** (`/login?auth_context=admin`).
+
+- `POST /auth/transition` — body: a random 64-character hex `transition_id` shared by this browser's tabs. Returns that ID, the next `transition_generation`, a server-authenticated `transition_lease_expires` Unix timestamp, and role-bound `transition_lease_signature`; requires the session CSRF token and is limited to 20 requests per minute per IP. The lease lasts 401 days (one day longer than Laravel's 400-day remember recaller).
+- Browser clients send `X-Stox-Session-Selector: v2.<transition_id>.<lease_expiry>.<lease_signature>.<transition_generation>` after a transition is issued. The server checks the HMAC, role, expiry, and current database row before selecting generation-specific session and remember-me cookies. Cookie aliases include the lease expiry, so pruning and recreating an ID cannot select old cookies. Expired namespaces require a fresh transition and sign-in. Expired transition rows are pruned after a one-day grace both on transition issuance and by the daily `auth:prune-expired-transition-state` scheduler task. A late older response cannot replace the newer generation. Headerless native clients continue using the legacy investor cookie names and need no selector or transition fields.
+- The selector tracks the latest attempt. Ordinary API calls and logout continue loading the last successfully activated session during a pending or failed login; login, Google challenge, and transition-mode CSRF bootstrap use the attempt alias. Failed credentials therefore leave an existing active session usable.
+- `POST /auth/login` — modern browser body includes `email`, `password`, optional `remember`, and all transition fields (`transition_id`, `transition_generation`, `transition_lease_expires`, `transition_lease_signature`) from `/auth/transition`. Headerless native clients may omit them. If email has a pending invite, returns `422` with `invite_setup_required: true` and `invite_token` (redirect user to `/invite/{token}`).
+- `GET /auth/google/config` — reports whether optional Google sign-in is fully configured; client ID is returned only while enabled.
+- `POST /auth/google/challenge` — guest body: all latest transition fields; authenticated linking may omit them. Creates a one-use session/role-bound OIDC nonce on the selected session. Guest login must first call `/auth/transition`, select that generation, and bootstrap CSRF on its session. Requires the stateful session CSRF token; disabled installations return `{enabled:false}`.
+- `POST /auth/google/login` — body: Google GIS `credential` ID token, `challenge_id` and all transition fields, optional `remember`, and, for first-time identity linking, the existing account `password`. Verified mapped provider subject signs into its existing user; matching email alone never creates a user or grants a role. An older ticket is rejected if another tab has started a newer login/logout.
+- `GET /auth/google/identity` — authenticated user's linked Google email, if any.
+- `POST /auth/google/link` — authenticated account linking; body: `credential`, `password`. Requires a recent password proof and verified Google email equal to the StoX account email.
+- `DELETE /auth/google/link` — authenticated unlink; body: `password`. Requires password reauthentication; native password login remains available.
+- `POST /auth/logout` (session) — modern browser body includes all latest transition fields from `/auth/transition`; it advances only the selected role context and rejects older in-flight auth completions. Headerless native clients may omit both fields and retain legacy logout behavior.
+- Remember-me migration — the first successful versioned login/logout for an account retires its shared pre-upgrade remember token once. Existing active session IDs remain valid except the exact legacy session being migrated/logged out; other remembered devices must authenticate again. New remember cookies use per-device random selectors and hashed secrets, rotate atomically on use, expire at the configured remember-me lifetime, and are revoked with their session through session management. Headerless callers continue to use the same cookie names and login/logout API; Google remains disabled by default.
+- `GET /auth/me` (session) — authenticated session returns `200` with `user.is_admin` (boolean) and `user.default_portfolio_id`. Headerless/native and legacy callers retain `200 {"user":null}` for a guest probe. A caller that sends a valid `X-Stox-Session-Selector` opts into the versioned transition contract: missing or role-mismatched session returns `401` with `user: null`. `X-Stox-Auth-Context` alone does not opt in.
 
 ## Active portfolio (multi-portfolio)
 
@@ -34,7 +46,7 @@ Portfolio-scoped endpoints (transactions, holdings, dashboard, alerts, settings 
 - Query `portfolio_id` (optional alternative)
 - If omitted, the user's **default** portfolio is used (`portfolio_profiles.is_default`)
 
-Active portfolio is **per browser tab** on the SPA (`sessionStorage` key `portfolio_active_id`); Laravel session cookies are shared across tabs, so the server does not store active portfolio in session.
+Active portfolio is **per browser tab** on the SPA (`sessionStorage` key `portfolio_active_id`); the server does not store active portfolio in either authentication session. Existing `X-Profile-Id` selection and server-side portfolio ownership checks remain in force.
 
 ### Portfolios (user-scoped)
 
