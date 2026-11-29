@@ -31,9 +31,11 @@ final class ReplayStrategyEvaluator
             ->distinct()->pluck('stock_id')->map(fn ($id) => (int) $id)->all();
         $quarantined = app(\App\Services\Bhavcopy\NseHistoricalPriceAdjustmentGate::class)
             ->quarantinedStockIds($stockIds);
-        if ($quarantined !== []) {
-            $stockIds = array_values(array_filter($stockIds, fn (int $id): bool => ! isset($quarantined[$id])));
-            $limitations[] = 'historical_adjustment_unproven_stocks_excluded';
+        $identityQuarantined = array_fill_keys(app(\App\Services\IdentityConflictQuarantineService::class)->blockedStockIds($stockIds), true);
+        if ($quarantined !== [] || $identityQuarantined !== []) {
+            $stockIds = array_values(array_filter($stockIds, fn (int $id): bool => ! isset($quarantined[$id]) && ! isset($identityQuarantined[$id])));
+            if ($quarantined !== []) $limitations[] = 'historical_adjustment_unproven_stocks_excluded';
+            if ($identityQuarantined !== []) $limitations[] = 'identity_conflict_quarantined_stocks_excluded';
         }
         $symbols = Stock::query()->whereIn('id', $stockIds)->pluck('symbol', 'id');
 
@@ -58,9 +60,11 @@ final class ReplayStrategyEvaluator
             $candidates = array_values(array_unique([...$stockIds, ...$held->keys()->map(fn ($id) => (int) $id)->all()]));
             $quarantinedCandidates = app(\App\Services\Bhavcopy\NseHistoricalPriceAdjustmentGate::class)
                 ->quarantinedStockIds($candidates);
+            $identityQuarantinedCandidates = array_fill_keys(app(\App\Services\IdentityConflictQuarantineService::class)->blockedStockIds($candidates), true);
             foreach ($candidates as $stockId) {
-                if (isset($quarantinedCandidates[$stockId])) {
-                    $limitations[] = 'historical_adjustment_unproven_stocks_excluded';
+                if (isset($quarantinedCandidates[$stockId]) || isset($identityQuarantinedCandidates[$stockId])) {
+                    if (isset($quarantinedCandidates[$stockId])) $limitations[] = 'historical_adjustment_unproven_stocks_excluded';
+                    if (isset($identityQuarantinedCandidates[$stockId])) $limitations[] = 'identity_conflict_quarantined_stocks_excluded';
                     continue;
                 }
                 $bars = $this->bars($stockId, $session);

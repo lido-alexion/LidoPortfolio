@@ -32,6 +32,7 @@ class V5PortfolioReplayFoundationTest extends TestCase
     public function test_replay_evaluates_pinned_strategy_and_screener_definitions_into_next_session_recommendation(): void
     {
         $stock = Stock::query()->create(['symbol' => 'PINNED', 'exchange' => 'NSE', 'name' => 'Pinned Candidate']);
+        $quarantined = Stock::query()->create(['symbol' => 'PINNED_BAD', 'exchange' => 'NSE', 'name' => 'Quarantined Candidate']);
         $date = Carbon::parse('2026-01-01');
         for ($day = 0; $day < 91; $day++) {
             $price = 100 + $day;
@@ -41,7 +42,16 @@ class V5PortfolioReplayFoundationTest extends TestCase
                 'close_price' => $price, 'volume' => 100000 + $day,
                 'data_source' => 'test', 'created_at' => $date->copy()->addDays($day)->endOfDay(),
             ]);
+            StockPrice::query()->create([
+                'stock_id' => $quarantined->id, 'price_date' => $date->copy()->addDays($day)->toDateString(),
+                'open_price' => $price - 1, 'high_price' => $price + 1, 'low_price' => $price - 2,
+                'close_price' => $price, 'volume' => 100000 + $day,
+                'data_source' => 'test', 'created_at' => $date->copy()->addDays($day)->endOfDay(),
+            ]);
         }
+        app(\App\Services\IdentityConflictQuarantineService::class)->record('NSE', '2026-04-01', str_repeat('b', 64), [
+            $quarantined->id => ['reason' => 'conflicting_identity_or_rows', 'evidence' => []],
+        ]);
         $session = '2026-04-01';
         $state = [
             'holdings' => [], 'pending_recommendations' => [],
@@ -66,8 +76,9 @@ class V5PortfolioReplayFoundationTest extends TestCase
         $result = app(ReplayStrategyEvaluator::class)->evaluate($state, $world, $session);
 
         $this->assertSame(1, $result['generated']);
-        $this->assertSame([], $result['limitations']);
+        $this->assertContains('identity_conflict_quarantined_stocks_excluded', $result['limitations']);
         $recommendation = $result['state']['pending_recommendations'][0];
+        $this->assertSame($stock->id, $recommendation['stock_id']);
         $this->assertSame('buy', $recommendation['side']);
         $this->assertSame('2026-04-02', $recommendation['first_eligible_session']);
         $this->assertSame(70, $recommendation['evidence']['artifact_version_id']);

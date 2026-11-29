@@ -280,6 +280,19 @@ class UniverseDailyBhavcopySyncService
                     ];
                     $conflicted += $matched['conflicts'];
                     $stats['bulk']['identity_conflicts'] += count($matched['conflicts']);
+                    if (! $dryRun && $matched['conflicts'] !== []) {
+                        $quarantineConflicts = [];
+                        foreach ($matched['conflicts'] as $stockId => $reason) {
+                            $quarantineConflicts[(int) $stockId] = [
+                                'reason' => $reason,
+                                'evidence' => $matched['conflict_evidence'][$stockId] ?? [],
+                                'evidence_truncated' => (bool) ($matched['conflict_evidence_truncated'][$stockId] ?? false),
+                            ];
+                        }
+                        app(\App\Services\IdentityConflictQuarantineService::class)->record(
+                            $exchange, $day->toDateString(), (string) ($data['source_revision_sha256'] ?? ''), $quarantineConflicts,
+                        );
+                    }
                     $fileStored = 0;
                     $failureStage = 'price_persistence';
                     foreach ($exchangeStocks as $stock) {
@@ -302,6 +315,12 @@ class UniverseDailyBhavcopySyncService
                     $file['status'] = $dryRun ? 'preview' : ($matched['conflicts'] === [] ? 'applied' : 'identity_conflict');
                     $file['stored_rows'] = $fileStored;
                     if (! $dryRun && $matched['conflicts'] === []) {
+                        $file['validated_identity_evidence'] = collect($exchangeStocks)->mapWithKeys(function ($stock) use ($matched) {
+                            $id = (int) $stock->id;
+                            if (! isset($matched['rows_by_stock_id'][$id])) return [];
+                            return [$id => ['symbol' => (string) $stock->symbol, 'series' => (string) $stock->series,
+                                'isin' => strtoupper(trim((string) $stock->isin))]];
+                        })->all();
                         $file['coverage_hash'] = $this->coverageHash($this->receiptCoverage($exchangeStocks->pluck('id')->all(), $day));
                         $file['price_trust_sha256'] = $this->priceTrustHash($file['historical_stock_ids'], $day);
                         $file['checked_at'] = now()->toIso8601String();

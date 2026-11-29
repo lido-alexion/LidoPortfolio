@@ -35,6 +35,10 @@ class DataQualityGuardService
             $map[(int) $stockId] = true;
         }
 
+        foreach (app(IdentityConflictQuarantineService::class)->blockedStockIds($stockIds) as $stockId) {
+            $map[(int) $stockId] = true;
+        }
+
         return $map;
     }
 

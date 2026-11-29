@@ -5,6 +5,8 @@ namespace Tests\Feature;
 use App\Jobs\DiscoverCorporateActionSources;
 use App\Models\CorporateAction;
 use App\Models\DataQualityIssue;
+use App\Models\IdentityConflictQuarantine;
+use App\Models\Setting;
 use App\Models\PortfolioProfile;
 use App\Models\PriceAdjustmentFactor;
 use App\Models\Stock;
@@ -17,6 +19,7 @@ use App\Services\Bhavcopy\NsePriceIdentityEvidence;
 use App\Services\Bhavcopy\BhavcopyStockMatcher;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Bus;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Http;
 use Illuminate\Support\Str;
@@ -47,6 +50,149 @@ class DataQualityApiTest extends TestCase
             ->postJson("/api/data-quality/issues/{$issue->id}/accept", ['notes' => 'Approved'])
             ->assertOk()
             ->assertJsonPath('data.issue_status', DataQualityIssue::STATUS_ACCEPTED);
+    }
+
+    public function test_identity_quarantine_admin_visibility_and_exact_corrected_source_resolution(): void
+    {
+        $admin = $this->createAdminUser();
+        $stock = $this->createDataQualityStock('IDQ');
+        $oldSha = str_repeat('a', 64);
+        $newSha = str_repeat('b', 64);
+        app(\App\Services\IdentityConflictQuarantineService::class)->record('NSE', '2026-11-27', $oldSha, [
+            $stock->id => ['reason' => 'conflicting_identity_or_rows', 'evidence' => []],
+        ]);
+        \Illuminate\Support\Facades\DB::table('portfolio_universe_price_session_outcomes')->insert([
+            'stock_id' => $stock->id, 'exchange' => 'NSE', 'session_date' => '2026-11-27',
+            'outcome' => 'systemic_error', 'reason' => 'identity_conflict', 'failure_stage' => 'identity_validation',
+            'source_revision_sha256' => $oldSha, 'observed_at' => now(), 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $row = IdentityConflictQuarantine::query()->firstOrFail();
+        $canonical = ['symbol' => (string) $stock->symbol, 'series' => (string) $stock->series, 'isin' => strtoupper(trim((string) $stock->isin))];
+        Setting::query()->create(['setting_key' => 'universe_price_sync_bulk_receipts_v1', 'setting_value' => json_encode([
+            'entries' => ['NSE:2026-11-27' => ['exchange' => 'NSE', 'date' => '2026-11-27', 'status' => 'applied',
+                'source_revision_sha256' => $newSha, 'validated_identity_evidence' => [(string) $stock->id => $canonical]]],
+        ], JSON_THROW_ON_ERROR)]);
+
+        $this->actingAs($admin)->getJson('/api/admin/identity-conflict-quarantines')->assertOk()
+            ->assertJsonPath('data.quarantines.0.stock_id', $stock->id);
+        $this->assertArrayHasKey($stock->id, app(\App\Services\DataQualityGuardService::class)->blockedStockIdMap([$stock->id]));
+        $this->actingAs($admin)->postJson("/api/admin/identity-conflict-quarantines/{$row->id}/resolve", [
+            'resolution_type' => 'corrected_source', 'corrected_source_sha256' => $newSha,
+            'review_note' => 'Reviewed exact corrected exchange source identity.',
+        ])->assertOk()->assertJsonPath('data.resolution_type', 'corrected_source');
+        $this->assertSame($admin->id, $row->fresh()->resolved_by);
+        $this->assertArrayNotHasKey($stock->id, app(\App\Services\DataQualityGuardService::class)->blockedStockIdMap([$stock->id]));
+    }
+
+    public function test_identity_quarantine_resolution_rejects_same_digest_and_is_admin_only(): void
+    {
+        $stock = $this->createDataQualityStock('IDQ2');
+        app(\App\Services\IdentityConflictQuarantineService::class)->record('NSE', '2026-11-27', str_repeat('c', 64), [
+            $stock->id => ['reason' => 'conflicting_identity_or_rows', 'evidence' => []],
+        ]);
+        $row = IdentityConflictQuarantine::query()->firstOrFail();
+        $this->postJson("/api/admin/identity-conflict-quarantines/{$row->id}/resolve", [
+            'resolution_type' => 'corrected_source', 'corrected_source_sha256' => str_repeat('c', 64),
+            'review_note' => 'Should remain unresolved until corrected source.',
+        ])->assertUnauthorized();
+        $admin = $this->createAdminUser();
+        $this->actingAs($admin)->postJson("/api/admin/identity-conflict-quarantines/{$row->id}/resolve", [
+            'resolution_type' => 'corrected_source', 'corrected_source_sha256' => str_repeat('c', 64),
+            'review_note' => 'Same source cannot prove correction.',
+        ])->assertUnprocessable();
+        $this->assertNull($row->fresh()->resolved_at);
+    }
+
+    public function test_corporate_action_resolution_accepts_ex_date_only_for_exact_approved_pair_and_complete_active_repair(): void
+    {
+        $stock = $this->createDataQualityStock('LIFECYCLE');
+        $oldIsin = 'INE111A01010';
+        $newIsin = 'INE111A01028';
+        $stock->update(['isin' => $newIsin]);
+        $price = StockPrice::query()->create(['stock_id' => $stock->id, 'price_date' => '2026-11-26',
+            'open_price' => 100, 'high_price' => 110, 'low_price' => 90, 'close_price' => 100,
+            'adjusted_close_price' => 100, 'volume' => 1000, 'data_source' => 'test', 'created_at' => now()]);
+        $issue = $this->createPendingExchangeIssue($stock, ['ex_date' => '2026-11-27', 'corporate_action_type' => 'split']);
+        $admin = $this->createAdminUser();
+        $this->actingAs($admin)->postJson("/api/data-quality/issues/{$issue->id}/accept", [
+            'applied_ratio' => 2, 'manual_evidence_override' => true, 'confirm_manual_evidence_override' => true,
+            'historical_isin' => $oldIsin, 'historical_valid_from' => '2026-11-20',
+        ])->assertOk();
+        $factor = PriceAdjustmentFactor::query()->where('issue_id', $issue->id)->firstOrFail();
+        app(CorporateActionPriceRepairService::class)->repairPendingFactors(factorId: $factor->id, dryRun: false);
+        app(\App\Services\IdentityConflictQuarantineService::class)->record('NSE', '2026-11-27', str_repeat('f', 64), [
+            $stock->id => ['reason' => 'conflicting_identity_or_rows', 'evidence' => [[
+                'canonical' => ['symbol' => $stock->symbol, 'series' => $stock->series, 'isin' => $oldIsin],
+                'observed' => ['symbol' => $stock->symbol, 'series' => $stock->series, 'isin' => $newIsin],
+            ]]],
+        ]);
+        $quarantine = IdentityConflictQuarantine::query()->firstOrFail();
+        $url = "/api/admin/identity-conflict-quarantines/{$quarantine->id}/resolve";
+        $request = ['resolution_type' => 'corporate_action', 'corporate_action_issue_id' => $issue->id,
+            'factor_id' => $factor->id, 'review_note' => 'Reviewed approved exact transition and completed repair proof.'];
+
+        $factor->update(['is_active' => false]);
+        $this->actingAs($admin)->postJson($url, $request)->assertUnprocessable();
+        $this->assertNull($quarantine->fresh()->resolved_at);
+        $factor->update(['is_active' => true]);
+        $extra = StockPrice::query()->create(['stock_id' => $stock->id, 'price_date' => '2026-11-25',
+            'open_price' => 80, 'high_price' => 90, 'low_price' => 70, 'close_price' => 80,
+            'adjusted_close_price' => 80, 'volume' => 500, 'data_source' => 'test', 'created_at' => now()]);
+        $this->actingAs($admin)->postJson($url, $request)->assertUnprocessable();
+        $this->assertNull($quarantine->fresh()->resolved_at);
+        $extra->delete();
+        $this->actingAs($admin)->postJson($url, $request)->assertOk()
+            ->assertJsonPath('data.resolution_type', 'corporate_action');
+        $this->assertNotNull($quarantine->fresh()->resolved_at);
+        $this->assertSame(1, DB::table('portfolio_price_adjustment_repair_snapshots')->where('factor_id', $factor->id)->count());
+
+        foreach (['2026-11-25', '2026-11-30'] as $session) {
+            app(\App\Services\IdentityConflictQuarantineService::class)->record('NSE', $session, hash('sha256', $session), [
+                $stock->id => ['reason' => 'conflicting_identity_or_rows', 'evidence' => [[
+                    'canonical' => ['symbol' => $stock->symbol, 'series' => $stock->series, 'isin' => $oldIsin],
+                    'observed' => ['symbol' => $stock->symbol, 'series' => $stock->series, 'isin' => $newIsin],
+                ]]],
+            ]);
+            $sessionRow = IdentityConflictQuarantine::query()->whereDate('session_date', $session)->firstOrFail();
+            $this->actingAs($admin)->postJson("/api/admin/identity-conflict-quarantines/{$sessionRow->id}/resolve", $request)
+                ->assertOk()->assertJsonPath('data.resolution_type', 'corporate_action');
+        }
+    }
+
+    public function test_legacy_migration_backfills_exact_samples_and_persists_incomplete_scope_marker(): void
+    {
+        $first = $this->createDataQualityStock('LEGACY_EXACT');
+        $other = $this->createDataQualityStock('LEGACY_OTHER');
+        Setting::query()->create(['setting_key' => 'universe_price_sync_bulk_receipts_v1', 'setting_value' => json_encode([
+            'entries' => ['NSE:2026-11-27' => ['exchange' => 'NSE', 'date' => '2026-11-27', 'status' => 'identity_conflict',
+                'identity_conflicts' => 2, 'identity_conflict_samples' => [['stock_id' => $first->id]],
+                'identity_conflict_samples_truncated' => true, 'source_revision_sha256' => str_repeat('9', 64)]],
+        ], JSON_THROW_ON_ERROR)]);
+        $migration = require database_path('migrations/2026_11_29_120001_create_identity_conflict_quarantines.php');
+        $migration->up();
+        $this->assertDatabaseHas('portfolio_identity_conflict_quarantines', ['stock_id' => $first->id]);
+        $this->assertDatabaseHas('portfolio_identity_conflict_scopes', ['exchange' => 'NSE', 'session_date' => '2026-11-27',
+            'source_sha256' => str_repeat('9', 64), 'state' => 'identity_inventory_incomplete']);
+        $blocked = app(\App\Services\DataQualityGuardService::class)->blockedStockIdMap([$first->id, $other->id]);
+        $this->assertArrayHasKey($first->id, $blocked);
+        $this->assertArrayNotHasKey($other->id, $blocked);
+        $this->assertSame(1, DB::table('portfolio_identity_conflict_scopes')->count(), 'Migration recovery is idempotent.');
+    }
+
+    public function test_identity_quarantine_migration_refuses_destructive_rollback_with_evidence(): void
+    {
+        $stock = $this->createDataQualityStock('IDQ3');
+        app(\App\Services\IdentityConflictQuarantineService::class)->record('NSE', '2026-11-27', str_repeat('e', 64), [
+            $stock->id => ['reason' => 'conflicting_identity_or_rows', 'evidence' => []],
+        ]);
+        $migration = require database_path('migrations/2026_11_29_120001_create_identity_conflict_quarantines.php');
+        try {
+            $migration->down();
+            $this->fail('Rollback must preserve durable quarantine evidence.');
+        } catch (\RuntimeException $exception) {
+            $this->assertStringContainsString('contains durable evidence', $exception->getMessage());
+        }
+        $this->assertDatabaseHas('portfolio_identity_conflict_quarantines', ['stock_id' => $stock->id]);
     }
 
     public function test_authenticated_admin_can_explicitly_accept_corporate_action_without_collected_evidence(): void
