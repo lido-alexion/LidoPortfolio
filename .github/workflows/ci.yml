@@ -60,7 +60,7 @@ jobs:
     name: PHPUnit (PHP 8.4)
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.backend == 'true' && (github.event_name == 'pull_request' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'))
+    if: needs.changes.outputs.backend == 'true' && (github.event_name == 'pull_request' && github.event.pull_request.draft == false || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'))
     # Canonical backend MySQL/PHPUnit suite exceeds 30 minutes on hosted runners.
     # Keep the complete required suite; allow sufficient time for it to finish.
     timeout-minutes: 90
@@ -106,7 +106,7 @@ jobs:
     name: Frontend tests and production build (Node 22)
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.frontend == 'true' && (github.event_name == 'pull_request' || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'))
+    if: needs.changes.outputs.frontend == 'true' && (github.event_name == 'pull_request' && github.event.pull_request.draft == false || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'))
     timeout-minutes: 45
     defaults:
       run:
@@ -139,7 +139,7 @@ jobs:
     name: VPS health monitor tests (Python 3.12)
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.vps_health == 'true'
+    if: needs.changes.outputs.vps_health == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     timeout-minutes: 5
     steps:
       - name: Check out repository
@@ -158,7 +158,7 @@ jobs:
     name: CI follow-up watcher tests (Python 3.12)
     runs-on: ubuntu-latest
     needs: changes
-    if: needs.changes.outputs.ci_watcher == 'true'
+    if: needs.changes.outputs.ci_watcher == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     timeout-minutes: 5
     steps:
       - name: Check out repository
