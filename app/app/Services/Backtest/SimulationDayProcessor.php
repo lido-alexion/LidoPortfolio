@@ -66,6 +66,9 @@ class SimulationDayProcessor
         )));
         $quarantined = app(\App\Services\Bhavcopy\NseHistoricalPriceAdjustmentGate::class)
             ->quarantinedStockIds($candidateIds);
+        foreach (app(\App\Services\IdentityConflictQuarantineService::class)->blockedStockIds($candidateIds) as $stockId) {
+            $quarantined[$stockId] = true;
+        }
 
         $thresholds = $config[TradingOsConfig::STRATEGY_THRESHOLDS] ?? [];
         $buyMin = (float) ($thresholds[TradingOsConfig::THRESHOLD_OPEN_POSITION] ?? TradingOsConfig::recommendationBuyScoreMin());

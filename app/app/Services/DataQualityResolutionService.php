@@ -192,6 +192,11 @@ class DataQualityResolutionService
         $candidateStockId = DataQualityIssue::query()->whereKey($issue->id)->value('stock_id');
         return DB::transaction(function () use ($issue, $candidateStockId, $notes, $userId) {
             $stock = Stock::query()->whereKey($candidateStockId)->lockForUpdate()->firstOrFail();
+            // Preserve the writer lock order used by identity resolution: stock,
+            // identity quarantine, DQ issue/factor, then historical price rows.
+            $identityQuarantines = DB::table('portfolio_identity_conflict_quarantines')
+                ->where('stock_id', $stock->id)->where('resolution_type', 'corporate_action')
+                ->whereNotNull('resolved_at')->orderBy('id')->lockForUpdate()->get();
             $issue = DataQualityIssue::query()->lockForUpdate()->findOrFail($issue->id);
             if ((int) $issue->stock_id !== (int) $stock->id) {
                 throw new DomainException('Issue stock changed while acquiring rollback locks.', 'DATA_QUALITY_STALE_RESOLUTION', 409);
@@ -224,6 +229,22 @@ class DataQualityResolutionService
                 'resolved_by' => $userId, 'notes' => $notes, 'resolved_at' => now(),
                 'metadata' => ['previous_status' => $issue->issue_status, 'price_repair_rollback' => $restored, 'factor_id' => $factor->id],
             ]);
+            foreach ($identityQuarantines as $quarantine) {
+                $resolutionEvidence = is_array($quarantine->resolution_evidence)
+                    ? $quarantine->resolution_evidence : json_decode((string) $quarantine->resolution_evidence, true);
+                if ((int) data_get($resolutionEvidence, 'proof.factor_id', 0) !== (int) $factor->id) continue;
+                $identityEvidence = is_array($quarantine->identity_evidence)
+                    ? $quarantine->identity_evidence : (json_decode((string) $quarantine->identity_evidence, true) ?: []);
+                $identityEvidence['resolution_invalidated_by_f042_rollback'] = [
+                    'factor_id' => (int) $factor->id, 'issue_id' => (int) $issue->id,
+                    'rollback_resolution_id' => (int) $resolution->id, 'invalidated_at' => now()->toIso8601String(),
+                ];
+                DB::table('portfolio_identity_conflict_quarantines')->where('id', $quarantine->id)->update([
+                    'identity_evidence' => json_encode($identityEvidence, JSON_THROW_ON_ERROR),
+                    'resolved_at' => null, 'resolved_by' => null, 'resolution_type' => null, 'resolution_evidence' => null,
+                    'updated_at' => now(),
+                ]);
+            }
             $metadata = $factor->metadata ?? [];
             $metadata['ohlcv_repair_status'] = \App\Models\PriceAdjustmentFactor::REPAIR_STATUS_ROLLED_BACK;
             $metadata['ohlcv_rollback'] = ['resolution_id' => $resolution->id, 'rolled_back_at' => now()->toIso8601String(), 'resolved_by' => $userId, 'rows_restored' => $restored['rows_restored']];

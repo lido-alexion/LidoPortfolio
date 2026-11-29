@@ -709,17 +709,26 @@ class UniverseDailyBhavcopySyncTest extends TestCase
         $saved['entries']['NSE:2026-11-27'] = $receipt;
         Setting::setValue(UniverseDailyBhavcopySyncService::KEY_RECEIPTS, json_encode($saved, JSON_THROW_ON_ERROR));
 
+        $unapproved = $service->run(collect([$stock]), Carbon::parse('2026-11-27'), Carbon::parse('2026-11-27'), $runId, 'universe-price-sync', $this->initialStats())['stats'];
+        $this->assertSame(1, $unapproved['bulk']['backoff_skips']);
+        $this->assertSame(0, $unapproved['bulk']['files_downloaded']);
+
         $issue = DataQualityIssue::query()->create([
             'stock_id' => 2030, 'symbol' => 'VGL', 'issue_type' => DataQualityIssue::TYPE_CORPORATE_ACTION,
             'issue_status' => DataQualityIssue::STATUS_PENDING_REVIEW, 'detection_method' => DataQualityIssue::DETECTION_METHOD_LEGACY_MANUAL,
             'detection_source' => 'test_admin_review', 'suggested_ratio' => 2.5, 'corporate_action_type' => 'split',
-            'ex_date' => '2026-11-16', 'detected_at' => now(),
+            'ex_date' => '2026-11-27', 'detected_at' => now(),
         ]);
         $admin = User::factory()->create(['is_admin' => true]);
         app(DataQualityResolutionService::class)->accept(
             $issue, 2.5, 'Independent review test', $admin->id, adminManualOverride: true,
             manualOverrideContext: ['historical_isin' => 'INE273D01027', 'historical_valid_from' => '2026-01-01'],
         );
+        $factor = PriceAdjustmentFactor::query()->where('issue_id', $issue->id)->sole();
+        $this->assertSame('2026-11-27', $factor->effective_ex_date->toDateString());
+        $this->assertSame(2.5, (float) $factor->applied_ratio);
+        $this->assertSame(2.5, (float) $factor->price_divisor);
+        $this->assertSame(2.5, (float) $factor->volume_multiplier);
 
         $second = $service->run(collect([$stock]), Carbon::parse('2026-11-27'), Carbon::parse('2026-11-27'), $runId, 'universe-price-sync', $this->initialStats())['stats'];
         $this->assertSame(0, $second['bulk']['backoff_skips']);
@@ -753,6 +762,118 @@ class UniverseDailyBhavcopySyncTest extends TestCase
         $saved = json_decode((string) Setting::getValue(UniverseDailyBhavcopySyncService::KEY_RECEIPTS), true);
         $this->assertSame($file['source_revision_sha256'], $saved['entries']['NSE:2026-10-26']['source_revision_sha256']);
         $this->assertSame(1, $saved['entries']['NSE:2026-10-26']['retry_attempt']);
+    }
+
+    public function test_master_identity_conflict_remains_receipt_evidence_without_auto_approval_or_price_proof(): void
+    {
+        // Receipt classification remains independent of the durable guard and
+        // cannot act as identity approval or corporate-action proof.
+        $stock = $this->stock('VGL', ['id' => 2030, 'isin' => 'INE273D01035']);
+        $this->source('NSE', [[
+            'FinInstrmId' => '2030', 'TckrSymb' => 'VGL', 'ISIN' => 'INE273D01027',
+        ]]);
+        $day = Carbon::parse('2026-11-27');
+        $runId = app(SyncLogService::class)->beginRun('universe-price-sync');
+
+        $result = app(UniverseDailyBhavcopySyncService::class)->run(
+            collect([$stock]), $day, $day, $runId, 'universe-price-sync', $this->initialStats(),
+        )['stats'];
+
+        $this->assertSame(1, $result['bulk']['identity_conflicts']);
+        $this->assertSame('identity_conflict', $result['bulk']['files'][0]['status']);
+        $this->assertSame(0, $result['stored_rows']);
+        $this->assertDatabaseMissing('portfolio_stock_prices', ['stock_id' => $stock->id]);
+        $this->assertDatabaseCount('portfolio_data_quality_issues', 0);
+        $this->assertDatabaseCount('portfolio_price_adjustment_factors', 0);
+        $this->assertArrayHasKey($stock->id, app(\App\Services\DataQualityGuardService::class)
+            ->blockedStockIdMap([$stock->id]), 'The independent durable quarantine supplies stock-level DQ blocking.');
+        $this->assertDatabaseHas('portfolio_identity_conflict_quarantines', [
+            'stock_id' => $stock->id, 'exchange' => 'NSE', 'session_date' => '2026-11-27',
+        ]);
+
+        $saved = json_decode((string) Setting::getValue(UniverseDailyBhavcopySyncService::KEY_RECEIPTS), true);
+        $receipt = $saved['entries']['NSE:2026-11-27'];
+        $this->assertSame('identity_conflict', $receipt['status']);
+        $this->assertSame('INE273D01035', $stock->fresh()->isin);
+        $this->assertSame('conflicting_identity_or_rows', $receipt['identity_conflict_samples'][0]['reason']);
+    }
+
+    public function test_legacy_receipt_conflict_blocks_only_exact_samples_including_truncated_inventory(): void
+    {
+        $first = $this->stock('LEGACY_A', ['id' => 91201]);
+        $second = $this->stock('LEGACY_B', ['id' => 91202]);
+        Setting::query()->create([
+            'setting_key' => UniverseDailyBhavcopySyncService::KEY_RECEIPTS,
+            'setting_value' => json_encode(['entries' => [
+                'NSE:2026-11-27' => ['exchange' => 'NSE', 'date' => '2026-11-27', 'status' => 'identity_conflict',
+                    'identity_conflicts' => 1, 'identity_conflict_samples' => [['stock_id' => $first->id, 'reason' => 'conflicting_identity_or_rows']],
+                    'source_revision_sha256' => str_repeat('a', 64)],
+            ]], JSON_THROW_ON_ERROR),
+        ]);
+
+        $before = \App\Models\IdentityConflictQuarantine::query()->count();
+        $blocked = app(\App\Services\DataQualityGuardService::class)->blockedStockIdMap([$first->id, $second->id]);
+        $this->assertArrayHasKey($first->id, $blocked);
+        $this->assertArrayNotHasKey($second->id, $blocked);
+        $this->assertSame($before, \App\Models\IdentityConflictQuarantine::query()->count(), 'Legacy fallback must remain read-only.');
+
+        $setting = Setting::query()->where('setting_key', UniverseDailyBhavcopySyncService::KEY_RECEIPTS)->firstOrFail();
+        $setting->update(['setting_value' => json_encode(['entries' => [
+            'NSE:2026-11-27' => ['exchange' => 'NSE', 'date' => '2026-11-27', 'status' => 'identity_conflict',
+                'identity_conflicts' => 2, 'identity_conflict_samples' => [['stock_id' => $first->id]],
+                'identity_conflict_samples_truncated' => true, 'source_revision_sha256' => str_repeat('b', 64)],
+        ]], JSON_THROW_ON_ERROR)]);
+        $blocked = app(\App\Services\DataQualityGuardService::class)->blockedStockIdMap([$first->id, $second->id]);
+        $this->assertArrayHasKey($first->id, $blocked);
+        $this->assertArrayNotHasKey($second->id, $blocked, 'Truncation must not block unrelated exchange stocks.');
+
+        $setting->update(['setting_value' => json_encode(['entries' => [
+            'NSE:2026-11-27' => ['exchange' => 'NSE', 'date' => '2026-11-27', 'status' => 'identity_conflict',
+                'identity_conflicts' => 1, 'identity_conflict_samples' => [['stock_id' => (string) $first->id.'.5']],
+                'source_revision_sha256' => str_repeat('c', 64)],
+        ]], JSON_THROW_ON_ERROR)]);
+        $blocked = app(\App\Services\DataQualityGuardService::class)->blockedStockIdMap([$first->id, $second->id]);
+        $this->assertArrayNotHasKey($first->id, $blocked, 'Fractional identifiers must not be truncated into a fabricated stock match.');
+        $this->assertArrayNotHasKey($second->id, $blocked);
+    }
+
+    public function test_retry_deferred_network_receipt_does_not_become_identity_quarantine(): void
+    {
+        $stock = $this->stock('NETWORK_RETRY', ['id' => 91206]);
+        Setting::query()->create(['setting_key' => UniverseDailyBhavcopySyncService::KEY_RECEIPTS,
+            'setting_value' => json_encode(['entries' => ['NSE:2026-11-27' => [
+                'exchange' => 'NSE', 'date' => '2026-11-27', 'status' => 'retry_deferred',
+                'failure_stage' => 'exchange_fetch', 'error' => 'provider timeout',
+            ]]], JSON_THROW_ON_ERROR)]);
+        $this->assertArrayNotHasKey($stock->id, app(\App\Services\DataQualityGuardService::class)
+            ->blockedStockIdMap([$stock->id]));
+    }
+
+    public function test_quarantine_is_idempotent_per_source_and_a_changed_hash_adds_evidence(): void
+    {
+        $stock = $this->stock('QIDEMP', ['id' => 91203]);
+        $service = app(\App\Services\IdentityConflictQuarantineService::class);
+        $entry = [$stock->id => ['reason' => 'conflicting_identity_or_rows', 'evidence' => [['observed' => ['isin' => 'INE000A00000']]]]];
+        $service->record('NSE', '2026-11-27', str_repeat('c', 64), $entry);
+        $service->record('NSE', '2026-11-27', str_repeat('c', 64), $entry);
+        $this->assertDatabaseCount('portfolio_identity_conflict_quarantines', 1);
+        $service->record('NSE', '2026-11-27', str_repeat('d', 64), $entry);
+        $this->assertDatabaseCount('portfolio_identity_conflict_quarantines', 2);
+        $service->record('NSE', '2026-11-27', 'not-a-digest', $entry);
+        $service->record('NSE', '2026-11-27', 'not-a-digest', $entry);
+        $this->assertDatabaseCount('portfolio_identity_conflict_quarantines', 3);
+        $this->assertDatabaseHas('portfolio_identity_conflict_quarantines', [
+            'stock_id' => $stock->id, 'source_sha256' => null, 'source_digest_status' => 'missing_or_invalid',
+        ]);
+        \App\Models\IdentityConflictQuarantine::query()->where('stock_id', $stock->id)->whereNull('source_sha256')
+            ->update(['resolved_at' => now(), 'resolved_by' => User::factory()->create(['is_admin' => true])->id,
+                'resolution_type' => 'corrected_source', 'resolution_evidence' => json_encode(['test' => true])]);
+        $service->record('NSE', '2026-11-27', 'not-a-digest', $entry);
+        $this->assertDatabaseCount('portfolio_identity_conflict_quarantines', 3);
+        $this->assertSame(1, \App\Models\IdentityConflictQuarantine::query()->where('stock_id', $stock->id)
+            ->whereNull('source_sha256')->whereNull('resolved_at')->count());
+        $this->assertNotNull(\App\Models\IdentityConflictQuarantine::query()->where('stock_id', $stock->id)
+            ->whereNull('source_sha256')->value('identity_evidence'));
     }
 
     public function test_file_diagnostics_preserve_parser_and_matcher_row_accounting(): void
