@@ -24,7 +24,7 @@ class KiteCurrentQuantityComparisonTest extends TestCase
         Http::preventStrayRequests();
     }
 
-    private function fixture(bool $position = false, string $accountIdentity = 'AB1234', int $brokerQuantity = 2, int $usedQuantity = 0, ?array $brokerRow = null, bool $emptyBrokerHoldings = false): array
+    private function fixture(bool $position = false, string $accountIdentity = 'AB1234', int $brokerQuantity = 2, int $usedQuantity = 0, ?array $brokerRow = null, bool $emptyBrokerHoldings = false, bool $providerError = false): array
     {
         $user = User::factory()->create();
         $profile = PortfolioProfile::query()->create(['user_id' => $user->id, 'name' => 'Synthetic live', 'portfolio_type' => 'live']);
@@ -34,7 +34,10 @@ class KiteCurrentQuantityComparisonTest extends TestCase
         $connection = new BrokerConnection(['user_id' => $user->id, 'provider' => 'kite', 'broker_user_id' => 'AB1234',
             'connected_at' => now(), 'expires_at' => now()->addHour()]);
         $connection->access_token = 'synthetic-token-never-print'; $connection->save();
-        Http::fake(function ($request) use ($position, $accountIdentity, $brokerQuantity, $usedQuantity, $brokerRow, $emptyBrokerHoldings) {
+        Http::fake(function ($request) use ($position, $accountIdentity, $brokerQuantity, $usedQuantity, $brokerRow, $emptyBrokerHoldings, $providerError) {
+            if ($providerError) {
+                return Http::response(['status' => 'error', 'message' => 'provider-secret-error-payload'], 401);
+            }
             return match (parse_url($request->url(), PHP_URL_PATH)) {
                 '/user/profile' => Http::response(['status' => 'success', 'data' => ['user_id' => $accountIdentity]]),
                 '/portfolio/holdings' => Http::response(['status' => 'success', 'data' => $emptyBrokerHoldings ? [] : [$brokerRow ?? [
@@ -78,6 +81,8 @@ class KiteCurrentQuantityComparisonTest extends TestCase
         $this->assertSame(1, $this->invokeCommand($user, $profile));
         $report = json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR);
         $this->assertFalse($report['passed']);
+        $this->assertSame('positions_validation', $report['stage']);
+        $this->assertSame('positions_present', $report['reason_code']);
         $this->assertArrayNotHasKey('counts', $report);
         $this->assertStringNotContainsString('SYNTH', Artisan::output());
     }
@@ -148,8 +153,24 @@ class KiteCurrentQuantityComparisonTest extends TestCase
     {
         [$user, $profile] = $this->fixture(accountIdentity: 'OTHER');
         $this->assertSame(1, $this->invokeCommand($user, $profile));
-        $this->assertStringNotContainsString('OTHER', Artisan::output());
-        $this->assertStringNotContainsString('AB1234', Artisan::output());
+        $output = Artisan::output();
+        $report = json_decode($output, true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame('provider_capture', $report['stage']);
+        $this->assertSame('identity_mismatch', $report['reason_code']);
+        $this->assertStringNotContainsString('OTHER', $output);
+        $this->assertStringNotContainsString('AB1234', $output);
+    }
+
+    public function test_provider_error_text_is_replaced_with_fixed_diagnostic_code(): void
+    {
+        [$user, $profile] = $this->fixture(providerError: true);
+
+        $this->assertSame(1, $this->invokeCommand($user, $profile));
+        $output = Artisan::output();
+        $report = json_decode($output, true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame('provider_capture', $report['stage']);
+        $this->assertSame('response_rejected', $report['reason_code']);
+        $this->assertStringNotContainsString('provider-secret-error-payload', $output);
     }
 
     public function test_ambiguous_live_profile_fails_before_any_provider_read(): void

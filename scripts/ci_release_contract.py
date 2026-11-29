@@ -106,18 +106,23 @@ def readiness_allowed(values: dict[str, str]) -> tuple[bool, str]:
             return False, "pull request candidate must use its synthetic merge ref"
         if action not in {"opened", "reopened", "synchronize", "ready_for_review", "converted_to_draft"}:
             return False, f"unsupported pull request action {action!r}"
-        if draft != "false" or action == "converted_to_draft":
-            return False, "draft pull requests cannot report readiness success"
+        if draft not in {"true", "false"}:
+            return False, "pull request draft state is missing or invalid"
+        if not re.fullmatch(r"[^/\s]+/[^/\s]+", values.get("GITHUB_REPOSITORY", "")):
+            return False, "workflow repository identity is missing or invalid"
+        if ((action == "ready_for_review" and draft != "false") or
+                (action == "converted_to_draft" and draft != "true")):
+            return False, "pull request lifecycle action is stale or inconsistent with draft state"
         if not re.fullmatch(r"[0-9a-f]{40}", current_head):
             return False, "current pull request head SHA is missing or invalid"
         if not re.fullmatch(r"[0-9a-f]{40}", current_base):
             return False, "current pull request base SHA is missing or invalid"
         if values.get("CURRENT_PR_NUMBER") != values.get("PR_NUMBER"):
             return False, "live pull request identity differs from the event pull request"
-        if (values.get("CURRENT_PR_STATE") != "open" or values.get("CURRENT_PR_DRAFT") != "false"
+        if (values.get("CURRENT_PR_STATE") != "open" or values.get("CURRENT_PR_DRAFT") != draft
                 or values.get("CURRENT_BASE_REF") != "master"
                 or values.get("CURRENT_BASE_REPO") != values.get("GITHUB_REPOSITORY")):
-            return False, "live pull request must be open, ready, and target master"
+            return False, "live pull request identity, state, draft status, or target is invalid"
         if values.get("EVENT_HEAD_SHA") != current_head:
             return False, "event head is stale or differs from the current pull request head"
         if not re.fullmatch(r"[0-9a-f]{40}", candidate) or values.get("WORKFLOW_SHA") != candidate or checked_out != candidate:
@@ -141,12 +146,15 @@ def readiness_allowed(values: dict[str, str]) -> tuple[bool, str]:
         if applicable not in {"true", "false"}:
             return False, f"{area.lower()} applicability is missing or invalid"
         expected = "success" if applicable == "true" else "skipped"
-        if result != expected:
+        deferred_draft_check = event == "pull_request" and draft == "true" and applicable == "true" and result == "skipped"
+        if result != expected and not deferred_draft_check:
             return False, f"{area.lower()} result {result!r}; expected {expected!r}"
     if values.get("AI_RUNTIME_RESULT") != "success":
         return False, "AI runtime check did not succeed"
     if event == "pull_request" and values.get("PACKAGE_RESULT") != "skipped":
         return False, "pull request packaging must remain disabled"
+    if event == "pull_request" and (draft == "true" or action == "converted_to_draft"):
+        return False, "draft pull requests cannot report readiness success"
     if event in {"push", "workflow_dispatch"}:
         expected_package = "success" if values.get("DEPLOYABLE") == "true" else "skipped"
         if values.get("PACKAGE_RESULT") != expected_package:
