@@ -324,6 +324,11 @@ class ExecutionEngine
         }
 
         $recommendation = $this->resolveRecommendation($profile, $stock, $input);
+        if ($recommendation !== null && app(\App\Services\DataQualityGuardService::class)->isBlockedStock($stock)) {
+            throw ValidationException::withMessages([
+                'stock' => ['Recommendation execution is blocked by unresolved data-quality evidence.'],
+            ]);
+        }
         $executeNow = array_key_exists('execute_now', $input)
             ? (bool) $input['execute_now']
             : false;
@@ -431,6 +436,12 @@ class ExecutionEngine
             $recommendation = TradingRecommendation::query()->find($order->recommendation_id);
         }
 
+        if ($recommendation !== null && empty($input['_from_broker_reconcile'])
+            && app(\App\Services\DataQualityGuardService::class)->isBlockedStock($stock)) {
+            throw ValidationException::withMessages([
+                'stock' => ['Recommendation execution is blocked by unresolved data-quality evidence.'],
+            ]);
+        }
         if ($recommendation !== null && $recommendation->isActionable()) {
             $this->lending->assertCanExecute($recommendation);
         }

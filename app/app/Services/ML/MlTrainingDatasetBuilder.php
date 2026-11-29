@@ -114,6 +114,7 @@ class MlTrainingDatasetBuilder
         if ($benchmark === null) {
             return [];
         }
+        $untrustedStockIds ??= $this->untrustedStockIds();
         $benchmarkSeries = $this->priceSeries($benchmark, $cutoff);
         $sessionDates ??= $this->verifiedSessionDates($benchmarkSeries, $cutoff);
         $referenceDates = [];
@@ -158,7 +159,7 @@ class MlTrainingDatasetBuilder
         // Both streaming passes use one point-in-time trust evaluation. If an
         // authorized repair commits meanwhile, it only composes adjusted bars;
         // an untrusted stock stays excluded for the full dataset build.
-        $untrustedStockIds = app(\App\Services\Bhavcopy\NseHistoricalPriceAdjustmentGate::class)->untrustedStockIds();
+        $untrustedStockIds = $this->untrustedStockIds();
         $referenceDates = $this->requiredReferenceDates($horizon, $cutoff, $sessionDates, $untrustedStockIds, $benchmark);
         $dates = array_keys($referenceDates);
         sort($dates);
@@ -302,7 +303,7 @@ class MlTrainingDatasetBuilder
         $quarantinedStocks = app(\App\Services\Bhavcopy\NseHistoricalPriceAdjustmentGate::class)
             ->applyStockEligibility(DB::query()->select('id')->from('portfolio_stocks'), 'portfolio_stocks', $untrustedStockIds);
 
-        return Stock::query()
+        $query = Stock::query()
             ->where('is_active', true)
             ->where(function ($query): void {
                 $query->where('is_benchmark', false)->orWhereNull('is_benchmark');
@@ -314,6 +315,14 @@ class MlTrainingDatasetBuilder
             ->whereExists(fn ($query) => $query->selectRaw('1')->from('portfolio_stock_prices')
                 ->whereColumn('portfolio_stock_prices.stock_id', 'portfolio_stocks.id'))
             ->orderBy('id');
+
+        return app(\App\Services\IdentityConflictQuarantineService::class)->excludeUnresolvedFromQuery($query);
+    }
+
+    /** @return list<int> */
+    private function untrustedStockIds(): array
+    {
+        return app(\App\Services\Bhavcopy\NseHistoricalPriceAdjustmentGate::class)->untrustedStockIds();
     }
 
     /** @return list<array{reference_date:string,label_end:string}> */
@@ -498,7 +507,8 @@ class MlTrainingDatasetBuilder
         if (! isset(['1m' => 21, '3m' => 63, '6m' => 126][$horizon])) {
             throw new RuntimeException('Unsupported ML horizon.');
         }
-        $stockQuery = $this->universeQuery();
+        $untrustedStockIds = $this->untrustedStockIds();
+        $stockQuery = $this->universeQuery($untrustedStockIds);
         $stockCount = (int) $stockQuery->count();
         $first = StockPrice::query()->whereDate('price_date', '<=', $cutoff->toDateString())->min('price_date');
         $last = StockPrice::query()->whereDate('price_date', '<=', $cutoff->toDateString())->max('price_date');

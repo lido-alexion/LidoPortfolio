@@ -1,0 +1,123 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "StoX Admin identity-conflict quarantine",
+    "version": "1.0.0",
+    "description": "Admin-only visibility and evidence-backed resolution for durable market identity conflicts. Browser requests select the Admin session context and enforce the session role and stale-tab identity. Cookie-authenticated mutations retain normal stateful Sanctum CSRF validation. No automatic release."
+  },
+  "security": [{ "sanctumCookie": [] }],
+  "paths": {
+    "/api/admin/identity-conflict-quarantines": {
+      "get": {
+        "summary": "List durable identity conflicts, exact legacy samples and unresolved unattributed scopes",
+        "parameters": [
+          { "$ref": "#/components/parameters/AdminBrowserContext" },
+          { "$ref": "#/components/parameters/RenderedBrowserIdentity" }
+        ],
+        "responses": {
+          "200": { "description": "Quarantine records with append-only resolution-event history and actors, legacy receipt summaries, incomplete scope markers and malformed-document status" },
+          "401": { "description": "Unauthenticated" },
+          "403": { "description": "Admin authorization required" }
+        }
+      }
+    },
+    "/api/admin/identity-conflict-quarantines/{quarantine}/legacy-evidence": {
+      "post": {
+        "summary": "Attach append-only human-reviewed evidence and retain exact original source bytes for a receipt-only legacy quarantine; does not resolve it",
+        "parameters": [
+          { "$ref": "#/components/parameters/QuarantineId" },
+          { "$ref": "#/components/parameters/AdminBrowserContext" },
+          { "$ref": "#/components/parameters/RenderedBrowserIdentity" },
+          { "$ref": "#/components/parameters/BrowserCsrfToken" },
+          { "$ref": "#/components/parameters/BrowserXsrfToken" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "multipart/form-data": { "schema": {
+            "type": "object", "required": ["source_file", "source_sha256", "source_record_number", "source_record_sha256", "official_evidence", "official_evidence_reviewed", "review_note"],
+            "properties": {
+              "source_file": { "type": "string", "format": "binary", "description": "Original UTF-8 exchange CSV; maximum 1,536 KiB. Combined source and PDF evidence limit: 1,400,000 raw bytes, including upload-safe multipart headroom under the verified 8 MiB request limit." },
+              "source_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+              "source_record_number": { "type": "integer", "minimum": 2 },
+              "source_record_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Digest of the exact raw CSV record extracted by the server parser." },
+              "official_evidence": { "type": "array", "minItems": 1, "maxItems": 5, "description": "Each official HTTPS PDF is limited to 512 KiB. Files must fit the 1,400,000-byte combined raw source/PDF cap; base64 persistence is separately bounded below the verified 16 MiB SQL packet limit.", "items": { "type": "object", "required": ["url", "sha256", "file"], "properties": { "url": { "type": "string", "format": "uri" }, "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }, "file": { "type": "string", "format": "binary" } } } },
+              "official_evidence_reviewed": { "type": "string", "enum": ["1", "true", "on", "yes"], "description": "Admin attestation that the source documents were opened and reviewed at their official exchange location." },
+              "review_note": { "type": "string", "minLength": 12, "maxLength": 2000 }
+            }
+          } } }
+        },
+        "responses": {
+          "201": { "description": "Append-only evidence review attribution recorded; quarantine remains active" },
+          "401": { "description": "Unauthenticated" },
+          "403": { "description": "Admin authorization required" },
+          "404": { "description": "Quarantine not found" },
+          "409": { "description": "Exact evidence package was already attached" },
+          "422": { "description": "Source, receipt, row extraction, official PDF or stock/session binding did not verify" }
+        }
+      }
+    },
+    "/api/admin/identity-conflict-quarantines/{quarantine}/resolve": {
+      "post": {
+        "summary": "Record a separately audited resolution action after exact source or verified corporate-action proof; same authenticated Admin may complete separate gated actions, and incomplete scopes cannot be resolved here",
+        "parameters": [
+          { "$ref": "#/components/parameters/QuarantineId" },
+          { "$ref": "#/components/parameters/AdminBrowserContext" },
+          { "$ref": "#/components/parameters/RenderedBrowserIdentity" },
+          { "$ref": "#/components/parameters/BrowserCsrfToken" },
+          { "$ref": "#/components/parameters/BrowserXsrfToken" }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": { "application/json": { "schema": {
+            "type": "object", "required": ["resolution_type", "review_note"],
+            "properties": {
+              "resolution_type": { "type": "string", "enum": ["corrected_source", "corporate_action"] },
+              "corrected_source_sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Required for corrected_source; must identify a distinct successful validated receipt for this stock/session." },
+              "corporate_action_issue_id": { "type": "integer", "description": "Required for corporate_action; accepted human-reviewed identity transition." },
+              "factor_id": { "type": "integer", "description": "Required for corporate_action; completed F042 repair with verified snapshots." },
+              "review_note": { "type": "string", "minLength": 12, "maxLength": 2000 }
+            }
+          } } }
+        },
+        "responses": {
+          "200": { "description": "Resolution evidence, actor and review timestamp recorded" },
+          "401": { "description": "Unauthenticated" },
+          "403": { "description": "Admin authorization required" },
+          "404": { "description": "Quarantine not found" },
+          "422": { "description": "Proof missing, stale, or invalid" }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "QuarantineId": {
+        "name": "quarantine", "in": "path", "required": true,
+        "schema": { "type": "integer", "minimum": 1 }
+      },
+      "AdminBrowserContext": {
+        "name": "X-Stox-Auth-Context", "in": "header", "required": false,
+        "description": "Browser-session requests must select `admin`; the selected cookie/session is checked against the authenticated account role. Personal API tokens are not browser sessions.",
+        "schema": { "type": "string", "enum": ["admin"] }
+      },
+      "RenderedBrowserIdentity": {
+        "name": "X-Stox-Auth-User", "in": "header", "required": false,
+        "description": "SPA browser requests send the rendered account ID (or `guest`). A stale account identity is rejected before the action executes.",
+        "schema": { "type": "string", "minLength": 1 }
+      },
+      "BrowserCsrfToken": {
+        "name": "X-CSRF-TOKEN", "in": "header", "required": false,
+        "description": "Required for cookie-authenticated stateful browser mutations. The SPA sends its selected-session token here; the Sanctum XSRF cookie/header compatibility flow remains supported.",
+        "schema": { "type": "string" }
+      },
+      "BrowserXsrfToken": {
+        "name": "X-XSRF-TOKEN", "in": "header", "required": false,
+        "description": "Sanctum compatibility header for the selected session's readable XSRF-TOKEN cookie; required for cookie-authenticated mutations using that compatibility flow.",
+        "schema": { "type": "string" }
+      }
+    },
+    "securitySchemes": {
+      "sanctumCookie": { "type": "apiKey", "in": "cookie", "name": "laravel_session", "description": "Sanctum browser-session authentication. Authentication context selects the role-specific cookie/session; routes enforce the selected session role and Admin authorization." }
+    }
+  }
+}
