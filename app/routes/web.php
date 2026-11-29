@@ -1,6 +1,12 @@
 <?php
 
 use Illuminate\Support\Facades\Route;
+
+// This endpoint intentionally lives in the web middleware group. A same-origin
+// GET fetch does not carry Origin, so Sanctum's stateful API detector may skip
+// StartSession even though the browser needs a session-bound CSRF token.
+Route::get('/api/auth/csrf-token', [\App\Http\Controllers\Api\AuthController::class, 'csrfToken']);
+
 /*
 | SPA fallback: React Router (BrowserRouter) handles client paths.
 | Without this, refreshing /holdings, /transactions, etc. returns 404 from Laravel.

@@ -17,7 +17,9 @@ use App\Services\DataQualityCorporateActionSyncService;
 use App\Services\DataQualityResolutionService;
 use App\Services\Bhavcopy\NsePriceIdentityEvidence;
 use App\Services\Bhavcopy\BhavcopyStockMatcher;
+use App\Http\Middleware\EnsureAuthSessionRole;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Bus;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
@@ -82,6 +84,97 @@ class DataQualityApiTest extends TestCase
         ])->assertOk()->assertJsonPath('data.resolution_type', 'corrected_source');
         $this->assertSame($admin->id, $row->fresh()->resolved_by);
         $this->assertArrayNotHasKey($stock->id, app(\App\Services\DataQualityGuardService::class)->blockedStockIdMap([$stock->id]));
+    }
+
+    public function test_identity_quarantine_routes_inherit_admin_session_role_and_stateful_api_contracts(): void
+    {
+        $routes = [
+            ['GET', '/api/admin/identity-conflict-quarantines'],
+            ['POST', '/api/admin/identity-conflict-quarantines/1/legacy-evidence'],
+            ['POST', '/api/admin/identity-conflict-quarantines/1/resolve'],
+        ];
+
+        foreach ($routes as [$method, $uri]) {
+            $route = app('router')->getRoutes()->match(Request::create($uri, $method));
+            $middleware = app('router')->gatherRouteMiddleware($route);
+
+            $this->assertContains(\Illuminate\Auth\Middleware\Authenticate::class.':sanctum', $middleware, "{$method} {$uri} must require Sanctum authentication.");
+            $this->assertContains(EnsureAuthSessionRole::class, $middleware, "{$method} {$uri} must enforce selected session role and stale-tab identity.");
+            $this->assertContains(\App\Http\Middleware\ResolveActivePortfolio::class, $middleware, "{$method} {$uri} must remain in the authenticated API route group.");
+            $this->assertContains(\App\Http\Middleware\EnsureUserIsAdmin::class, $middleware, "{$method} {$uri} must require Admin authorization.");
+            $this->assertContains(\Laravel\Sanctum\Http\Middleware\EnsureFrontendRequestsAreStateful::class, $middleware, "{$method} {$uri} must retain Sanctum's stateful browser/CSRF middleware.");
+        }
+
+        $this->assertSame(\App\Http\Middleware\RequireSessionCsrfToken::class, config('sanctum.middleware.validate_csrf_token'));
+    }
+
+    public function test_identity_quarantine_openapi_contract_documents_browser_role_identity_and_csrf_headers(): void
+    {
+        $spec = json_decode(
+            file_get_contents(base_path('openapi/identity-conflict-quarantine.json')),
+            true,
+            512,
+            JSON_THROW_ON_ERROR,
+        );
+        $paths = $spec['paths'];
+        $this->assertCount(3, $paths);
+
+        foreach ($paths as $path => $operations) {
+            foreach ($operations as $operation) {
+                $references = array_column($operation['parameters'] ?? [], '$ref');
+                $this->assertContains('#/components/parameters/AdminBrowserContext', $references, "{$path} must document selected Admin browser context.");
+                $this->assertContains('#/components/parameters/RenderedBrowserIdentity', $references, "{$path} must document stale-tab identity binding.");
+                if (strtoupper((string) array_key_first($operations)) !== 'GET') {
+                    $this->assertContains('#/components/parameters/BrowserCsrfToken', $references, "{$path} mutation must document its stateful browser CSRF token.");
+                    $this->assertContains('#/components/parameters/BrowserXsrfToken', $references, "{$path} mutation must document Sanctum's compatibility CSRF header.");
+                }
+            }
+        }
+
+        $parameters = $spec['components']['parameters'];
+        $this->assertSame(['admin'], $parameters['AdminBrowserContext']['schema']['enum']);
+        $this->assertSame('X-Stox-Auth-User', $parameters['RenderedBrowserIdentity']['name']);
+        $this->assertSame('X-CSRF-TOKEN', $parameters['BrowserCsrfToken']['name']);
+        $this->assertSame('X-XSRF-TOKEN', $parameters['BrowserXsrfToken']['name']);
+    }
+
+    public function test_identity_quarantine_routes_reject_wrong_browser_context_and_stale_admin_tab_before_mutation(): void
+    {
+        $stock = $this->createDataQualityStock('AUTHIDQ');
+        app(\App\Services\IdentityConflictQuarantineService::class)->record('NSE', '2026-11-27', str_repeat('d', 64), [
+            $stock->id => ['reason' => 'conflicting_identity_or_rows', 'evidence' => []],
+        ]);
+        $quarantine = IdentityConflictQuarantine::query()->firstOrFail();
+        $admin = $this->createAdminUser();
+        $replacementAdmin = $this->createAdminUser();
+
+        $this->actingAs($admin)
+            ->withHeader('X-Stox-Auth-Context', 'investor')
+            ->getJson('/api/admin/identity-conflict-quarantines')
+            ->assertUnauthorized();
+
+        $this->actingAs($admin)
+            ->withHeader('X-Stox-Auth-User', (string) $replacementAdmin->id)
+            ->postJson("/api/admin/identity-conflict-quarantines/{$quarantine->id}/resolve", [
+                'resolution_type' => 'corrected_source',
+                'corrected_source_sha256' => str_repeat('e', 64),
+                'review_note' => 'Stale browser identity must be rejected before any resolution.',
+            ])
+            ->assertUnauthorized();
+
+        $this->assertNull($quarantine->fresh()->resolved_at);
+        $this->assertDatabaseCount('portfolio_identity_conflict_resolution_events', 0);
+    }
+
+    public function test_explicit_admin_api_token_keeps_its_existing_nonbrowser_context_contract(): void
+    {
+        $admin = $this->createAdminUser();
+        $token = $admin->createToken('identity-quarantine-test', ['*'])->plainTextToken;
+
+        $this->withHeader('Authorization', 'Bearer '.$token)
+            ->withHeader('X-Stox-Auth-Context', 'investor')
+            ->getJson('/api/admin/identity-conflict-quarantines')
+            ->assertOk();
     }
 
     public function test_identity_quarantine_resolution_rejects_same_digest_and_is_admin_only(): void

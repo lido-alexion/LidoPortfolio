@@ -51,6 +51,24 @@ class PortfolioMiddlewareTest extends TestCase
         $this->assertCount(1, $response->json('data'));
     }
 
+    public function test_admin_auth_transition_and_google_identity_routes_skip_portfolio_resolution(): void
+    {
+        $admin = User::query()->create([
+            'name' => 'Portfolio-free admin',
+            'email' => 'transition-admin-'.Str::random(8).'@example.test',
+            'password' => 'password123',
+            'is_admin' => true,
+        ]);
+
+        $this->actingAs($admin)
+            ->postJson('/api/auth/transition', ['transition_id' => str_repeat('b', 64)])
+            ->assertOk();
+        $this->actingAs($admin)->getJson('/api/auth/google/identity')->assertOk();
+        $this->actingAs($admin)->postJson('/api/auth/google/challenge', ['transition_id' => str_repeat('b', 64)])
+            ->assertOk();
+        $this->assertSame(0, \Illuminate\Support\Facades\DB::table('portfolio_profiles')->count());
+    }
+
     public function test_profile_header_scopes_transaction_list(): void
     {
         $user = User::query()->create([

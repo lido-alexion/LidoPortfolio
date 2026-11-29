@@ -35,9 +35,12 @@ class LidoTelemetryBusinessEventsTest extends TestCase
             'remember' => false,
         ]);
         $request->headers->set('Accept', 'application/json');
+        $request->attributes->set('auth_session_context', 'investor');
+        $request->merge(['transition_id' => str_repeat('c', 64)]);
         $session = app('session.store');
         $session->start();
         $request->setLaravelSession($session);
+        $request->merge(app(\App\Services\AuthTransitionService::class)->advance($request));
 
         $response = app(AuthController::class)->login($request);
 
