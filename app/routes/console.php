@@ -26,8 +26,19 @@ use App\Support\TradingCalendar;
 use App\Support\TradingOsConfig;
 use Illuminate\Foundation\Inspiring;
 use Illuminate\Support\Facades\Artisan;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schedule;
 use Illuminate\Support\Facades\Schema;
+
+Artisan::command('auth:prune-expired-transition-state', function () {
+    $transitions = DB::table('auth_transition_generations')
+        ->where('expires_at', '<', now()->subDay())->delete();
+    $rememberCredentials = DB::table('auth_remember_credentials')
+        ->where('expires_at', '<', now())->delete();
+    $retiredSessions = DB::table('auth_retired_sessions')
+        ->where('expires_at', '<', now())->delete();
+    $this->info("Pruned {$transitions} expired auth transitions, {$rememberCredentials} expired remember credentials, and {$retiredSessions} expired session tombstones.");
+})->purpose('Prune expired authentication transition and remember state');
 
 $captureFailedScheduledOutput = static function (string $task): \Closure {
     return static function (\Illuminate\Support\Stringable $output) use ($task): void {
@@ -491,6 +502,10 @@ Schedule::command('portfolio:daily-sync')
     ->timezone($timezone)
     ->when($marketDataSyncDue)
     ->name('daily-market-data');
+
+Schedule::command('auth:prune-expired-transition-state')
+    ->dailyAt('03:17')->timezone('Asia/Kolkata')->withoutOverlapping()
+    ->name('auth-transition-state-prune');
 
 Schedule::command('portfolio:kite-funds-snapshot --source=periodic')
     ->everyTwoHours()->timezone($timezone)->withoutOverlapping()->name('kite-funds-periodic-snapshot');
