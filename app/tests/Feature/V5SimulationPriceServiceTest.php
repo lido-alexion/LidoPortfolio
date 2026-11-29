@@ -67,4 +67,23 @@ class V5SimulationPriceServiceTest extends TestCase
         $this->assertContains('historical_adjustment_unproven', $result['limitations']);
         $this->assertSame(162.66, (float) StockPrice::query()->where('stock_id', $stock->id)->value('close_price'));
     }
+
+    public function test_identity_quarantine_blocks_paper_strategy_execution_price(): void
+    {
+        $stock = Stock::query()->create(['symbol' => 'IDQPRICE', 'exchange' => 'NSE', 'name' => 'Identity Quarantined']);
+        StockPrice::query()->create([
+            'stock_id' => $stock->id, 'price_date' => '2026-11-27',
+            'open_price' => 20, 'high_price' => 22, 'low_price' => 19, 'close_price' => 21,
+            'data_source' => 'test-feed', 'created_at' => now(),
+        ]);
+        app(\App\Services\IdentityConflictQuarantineService::class)->record('NSE', '2026-11-27', str_repeat('d', 64), [
+            $stock->id => ['reason' => 'conflicting_identity_or_rows', 'evidence' => []],
+        ]);
+
+        $result = app(SimulationPriceService::class)->resolve($stock->id, '2026-11-27', 'next_open');
+
+        $this->assertSame('blocked', $result['status']);
+        $this->assertNull($result['execution_price']);
+        $this->assertContains('identity_conflict_quarantine', $result['limitations']);
+    }
 }

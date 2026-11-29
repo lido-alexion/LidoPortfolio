@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { allowProductionSmokeRequest as allowed, allowTransientWelcomeSkipRequest as allowWelcomeSkip, createTransientWelcomeSkipGate, neutralizeProductionSmokeRequest as neutralized, productionSmokeBlockReason, summarizeProductionSmokeBlocks, transientWelcomeSkipPayload } from '../e2e/productionSmokePolicy.js';
+import { allowLoginTransitionRequest, allowProductionSmokeRequest as allowed, allowTransientWelcomeSkipRequest as allowWelcomeSkip, createLoginTransitionGate, createTransientWelcomeSkipGate, neutralizeProductionSmokeRequest as neutralized, productionSmokeBlockReason, summarizeProductionSmokeBlocks, transientWelcomeSkipPayload } from '../e2e/productionSmokePolicy.js';
 const base = 'https://stox.example.test';
 test('production smoke permits only same-origin reads and narrow login/telemetry POSTs', () => {
     assert.equal(allowed('GET', `${base}/api/v1/recommendations`, base), true);
@@ -20,6 +20,34 @@ test('production smoke permits only same-origin reads and narrow login/telemetry
     assert.equal(allowed('POST', `${base}/api/telemetry-unrelated`, base), false);
     assert.equal(allowed('GET', 'https://broker.example.test/orders', base), false);
     assert.equal(allowed('POST', 'https://broker.example.test/api/auth/login', base, { login: true }), false);
+});
+
+test('production smoke admits only one exact native login transition bootstrap', () => {
+    const endpoint = `${base}/api/auth/transition`;
+    const body = JSON.stringify({ transition_id: 'a'.repeat(64) });
+    assert.equal(allowLoginTransitionRequest('POST', endpoint, base, body, { login: true }), true);
+    assert.equal(allowed('POST', endpoint, base, { login: true }), false, 'transition is admitted only through the guarded exception');
+    for (const [method, url, payload, inLogin] of [
+        ['POST', endpoint, body, false],
+        ['POST', endpoint, body, 1],
+        ['GET', endpoint, body, true],
+        ['POST', `${endpoint}?x=1`, body, true],
+        ['POST', 'https://other.example.test/api/auth/transition', body, true],
+        ['POST', endpoint, '{', true],
+        ['POST', endpoint, JSON.stringify({ transition_id: 'A'.repeat(64) }), true],
+        ['POST', endpoint, JSON.stringify({ transition_id: 'a'.repeat(64), extra: true }), true],
+        ['POST', endpoint, JSON.stringify({ transition_id: 'a'.repeat(63) }), true],
+        ['POST', endpoint, JSON.stringify({ transition_id: ['a'.repeat(64)] }), true],
+        ['POST', endpoint, JSON.stringify({ transition_id: null }), true],
+        ['POST', `${endpoint}#fragment`, body, true],
+        ['POST', `${base}/api/auth/transition/other`, body, true],
+        ['PUT', endpoint, body, true],
+    ]) assert.equal(allowLoginTransitionRequest(method, url, base, payload, { login: inLogin }), false);
+    const gate = createLoginTransitionGate(base);
+    assert.equal(gate('POST', endpoint, body, { login: false }), false);
+    assert.equal(gate('POST', endpoint, body, { login: true }), true);
+    assert.equal(gate('POST', endpoint, body, { login: true }), false, 'second transition attempt is blocked');
+    assert.equal(gate('POST', `${base}/api/auth/login`, body, { login: true }), false);
 });
 
 

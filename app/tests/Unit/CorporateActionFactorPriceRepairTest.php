@@ -284,6 +284,94 @@ class CorporateActionFactorPriceRepairTest extends TestCase
         $this->assertSame(2, PriceAdjustmentFactor::query()->pendingOhlcvRepair()->where('stock_id', $stock->id)->count());
     }
 
+    public function test_vgl_fractional_split_uses_november_27_boundary_and_refreshes_overlap_proof(): void
+    {
+        $stock = $this->createDataQualityStock('VGL'.Str::random(3));
+        $stock->update(['symbol' => 'VGL', 'isin' => 'INE273D01035']);
+        $identityEvidence = config('universe_nse_price_identities');
+        $identityEvidence['transitions']['TEST_VGL_2026'] = [
+            'symbol' => 'VGL',
+            'new_isin' => 'INE273D01035',
+            'effective_on' => '2026-11-27',
+            'requires_price_adjustment_proof' => true,
+            'price_divisor' => 2.5,
+        ];
+        config(['universe_nse_price_identities' => $identityEvidence]);
+        $this->seedOhlcv($stock->id, '2026-11-13', 250, 101, high: 275, low: 225);
+        $this->seedOhlcv($stock->id, '2026-11-16', 250, 101, high: 275, low: 225);
+        $this->seedOhlcv($stock->id, '2026-11-26', 250, 101, high: 275, low: 225);
+        $this->seedOhlcv($stock->id, '2026-11-27', 250, 101, high: 275, low: 225);
+        $this->seedOhlcv($stock->id, '2026-11-30', 250, 101, high: 275, low: 225);
+
+        $prior = $this->createPendingFactor($stock, [
+            'effective_ex_date' => '2026-11-16',
+            'applied_ratio' => 2.0,
+            'price_divisor' => 2.0,
+            'volume_multiplier' => 2.0,
+        ]);
+        $vgl = $this->createPendingFactor($stock, [
+            'effective_ex_date' => '2026-11-27',
+            'applied_ratio' => 2.5,
+            'price_divisor' => 2.5,
+            'volume_multiplier' => 2.5,
+        ]);
+        $repair = app(CorporateActionPriceRepairService::class);
+        $gate = app(\App\Services\Bhavcopy\NseHistoricalPriceAdjustmentGate::class);
+        $this->assertContains($stock->id, $gate->untrustedStockIds());
+        $this->assertArrayHasKey($stock->id, app(\App\Services\DataQualityGuardService::class)
+            ->blockedStockIdMap([$stock->id]));
+        $this->assertNull(app(\App\Services\Bhavcopy\NsePriceIdentityEvidence::class)
+            ->canonicalIsin(['symbol' => 'VGL', 'isin' => 'INE273D01027'], '2026-11-26'));
+
+        $preview = $repair->repairPendingFactors(factorId: $prior->id, dryRun: true);
+        $this->assertSame('2026-11-16', $preview['details'][0]['ex_date']);
+        $this->assertSame(250.0, (float) StockPrice::query()->where('stock_id', $stock->id)
+            ->whereDate('price_date', '2026-11-13')->value('close_price'));
+        $this->assertSame(1, $repair->repairPendingFactors(factorId: $prior->id, dryRun: false)['repaired']);
+
+        $vglPreview = $repair->repairPendingFactors(factorId: $vgl->id, dryRun: true);
+        $this->assertSame('2026-11-27', $vglPreview['details'][0]['ex_date']);
+        $this->assertEquals(2.5, $vglPreview['details'][0]['price_divisor']);
+        $this->assertEquals(2.5, $vglPreview['details'][0]['volume_multiplier']);
+        $this->assertSame(250.0, (float) StockPrice::query()->where('stock_id', $stock->id)
+            ->whereDate('price_date', '2026-11-26')->value('close_price'));
+        $this->assertContains($stock->id, $gate->untrustedStockIds());
+
+        $result = $repair->repairPendingFactors(factorId: $vgl->id, dryRun: false);
+        $this->assertSame(1, $result['repaired']);
+        $this->assertSame(50.0, (float) StockPrice::query()->where('stock_id', $stock->id)
+            ->whereDate('price_date', '2026-11-13')->value('close_price'));
+        $this->assertSame(55.0, (float) StockPrice::query()->where('stock_id', $stock->id)
+            ->whereDate('price_date', '2026-11-13')->value('high_price'));
+        $this->assertSame(45.0, (float) StockPrice::query()->where('stock_id', $stock->id)
+            ->whereDate('price_date', '2026-11-13')->value('low_price'));
+        $this->assertSame(50.0, (float) StockPrice::query()->where('stock_id', $stock->id)
+            ->whereDate('price_date', '2026-11-13')->value('adjusted_close_price'));
+        $this->assertSame(505, (int) StockPrice::query()->where('stock_id', $stock->id)
+            ->whereDate('price_date', '2026-11-13')->value('volume'));
+        $this->assertSame(100.0, (float) StockPrice::query()->where('stock_id', $stock->id)
+            ->whereDate('price_date', '2026-11-16')->value('close_price'));
+        $this->assertSame(253, (int) StockPrice::query()->where('stock_id', $stock->id)
+            ->whereDate('price_date', '2026-11-26')->value('volume'));
+        foreach (['2026-11-27', '2026-11-30'] as $unchangedDate) {
+            $this->assertSame(250.0, (float) StockPrice::query()->where('stock_id', $stock->id)
+                ->whereDate('price_date', $unchangedDate)->value('close_price'));
+            $this->assertSame(101, (int) StockPrice::query()->where('stock_id', $stock->id)
+                ->whereDate('price_date', $unchangedDate)->value('volume'));
+        }
+
+        $prior->refresh();
+        $this->assertSame(PriceAdjustmentFactor::REPAIR_STATUS_COMPLETED, $prior->metadata['ohlcv_repair_status']);
+        $this->assertSame(
+            $gate->historyEvidence((int) $stock->id, '2026-11-16')['rows_sha256'],
+            $prior->metadata['ohlcv_repair']['rows_sha256'],
+        );
+        $this->assertSame(PriceAdjustmentFactor::REPAIR_STATUS_COMPLETED, $vgl->fresh()->metadata['ohlcv_repair_status']);
+        $this->assertNotContains($stock->id, $gate->untrustedStockIds());
+        $this->assertArrayNotHasKey($stock->id, app(\App\Services\DataQualityGuardService::class)
+            ->blockedStockIdMap([$stock->id]));
+    }
+
     public function test_unsupported_action_type_is_rejected(): void
     {
         $stock = $this->createDataQualityStock('DIV'.Str::random(3));

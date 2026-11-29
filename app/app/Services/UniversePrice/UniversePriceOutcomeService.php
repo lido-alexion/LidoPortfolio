@@ -110,7 +110,12 @@ class UniversePriceOutcomeService
                 } elseif (is_array($file) && ($file['status'] ?? null) === 'identity_conflict') {
                     $outcome = 'systemic_error';
                     $failureStage = 'identity_validation';
-                    $reason = 'identity_conflict';
+                    $exactConflict = collect($file['identity_conflict_samples'] ?? [])->contains(
+                        fn ($sample) => is_array($sample) && (int) ($sample['stock_id'] ?? 0) === (int) $stock->id,
+                    );
+                    // The file-level failure affects availability, but only an
+                    // exact sample proves this stock had an identity conflict.
+                    $reason = $exactConflict ? 'identity_conflict' : 'source_file_identity_conflict';
                     $attempt = max($attempt, (int) ($file['retry_attempt'] ?? 1));
                     [$retryAfter, $validRetryAfter] = $this->sqlRetryTimestamp($file['retry_after'] ?? null);
                     if (! $validRetryAfter) {

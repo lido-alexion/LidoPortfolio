@@ -462,6 +462,9 @@ Route::middleware(['auth:sanctum', EnsureAuthSessionRole::class, 'active.portfol
     Route::post('/settings/test-telegram', [SettingsController::class, 'testTelegram']);
 
     Route::middleware('admin')->group(function () {
+        Route::get('/admin/identity-conflict-quarantines', [\App\Http\Controllers\Api\IdentityConflictQuarantineController::class, 'index']);
+        Route::post('/admin/identity-conflict-quarantines/{quarantine}/legacy-evidence', [\App\Http\Controllers\Api\IdentityConflictQuarantineController::class, 'attachLegacyEvidence'])->whereNumber('quarantine')->middleware('throttle:10,1');
+        Route::post('/admin/identity-conflict-quarantines/{quarantine}/resolve', [\App\Http\Controllers\Api\IdentityConflictQuarantineController::class, 'resolve'])->whereNumber('quarantine');
         Route::get('/admin/log-error-triages', [\App\Http\Controllers\Api\LogErrorTriageAdminController::class, 'index']);
         Route::get('/admin/log-error-triages/{triage}', [\App\Http\Controllers\Api\LogErrorTriageAdminController::class, 'show'])->whereNumber('triage');
         Route::put('/admin/ai-platform/concurrency', [AiPlatformAdminController::class, 'concurrency']);
