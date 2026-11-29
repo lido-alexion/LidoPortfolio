@@ -1,4 +1,4 @@
-import { allowProductionSmokeRequest, createTransientWelcomeSkipGate, neutralizeProductionSmokeRequest, productionSmokeBlockReason, transientWelcomeSkipPayload } from './productionSmokePolicy.js';
+import { allowProductionSmokeRequest, createLoginTransitionGate, createTransientWelcomeSkipGate, neutralizeProductionSmokeRequest, productionSmokeBlockReason, transientWelcomeSkipPayload } from './productionSmokePolicy.js';
 import { readOnlyReviewHeading } from './productionSmokeSelectors.js';
 import { captureKiteMenuHitTest, createComboPreferenceLifecycleCapture, createGuidedTourResponseCapture, readGuidedTourPayload, safeAuthenticatedSmokeStage, waitForPresetChartGeometry } from './productionSmokeDiagnostics.js';
 
@@ -32,11 +32,13 @@ try {
     });
     page.setDefaultTimeout(20_000);
     let login = true;
+    let nativeLoginSubmitted = false;
     let blocked = false;
     let welcomeSkipUiActionInProgress = false;
     let welcomeSkipFulfilledLocally = false;
     let welcomeSkipRequest = null;
     let welcomeSkipResponsePayload = null;
+    const claimLoginTransition = createLoginTransitionGate(baseURL);
     const claimWelcomeSkipRequest = createTransientWelcomeSkipGate(baseURL);
     await page.route('**/*', async route => {
         const request = route.request();
@@ -59,6 +61,7 @@ try {
                 body: JSON.stringify({ data: welcomeSkipResponsePayload }),
             });
         }
+        if (claimLoginTransition(method, url, request.postData(), { login: login && nativeLoginSubmitted })) return route.continue();
         if (!allowProductionSmokeRequest(method, url, baseURL, { login })) {
             blocked = true;
             blockedReasons.add(productionSmokeBlockReason(method, url, baseURL));
@@ -71,6 +74,7 @@ try {
     if (!response?.ok()) throw new Error();
     await page.getByLabel('Email').fill(email);
     await page.getByLabel('Password').fill(password);
+    nativeLoginSubmitted = true;
     await page.getByRole('button', { name: 'Login', exact: true }).click();
     await page.getByRole('heading', { name: 'Login', exact: true }).waitFor({ state: 'hidden', timeout: 30_000 });
     login = false;
