@@ -135,6 +135,8 @@ class ReadinessGateTests(unittest.TestCase):
             "EVENT_HEAD_SHA": "b" * 40, "CURRENT_HEAD_SHA": "b" * 40,
             "CURRENT_BASE_SHA": "c" * 40, "CURRENT_BASE_REF": "master",
             "CURRENT_BASE_REPO": "lido-alexion/LidoPortfolio",
+            "LIVE_MASTER_SHA": "c" * 40, "LIVE_MASTER_REF": "master",
+            "LIVE_MASTER_REPO": "lido-alexion/LidoPortfolio",
             "CURRENT_PR_NUMBER": "12", "PR_NUMBER": "12",
             "CURRENT_PR_STATE": "open", "CURRENT_PR_DRAFT": "false",
             "CHECKED_OUT_PARENTS": "c" * 40 + " " + "b" * 40,
@@ -176,6 +178,8 @@ class ReadinessGateTests(unittest.TestCase):
             "EVENT_HEAD_SHA": "b" * 40, "CURRENT_HEAD_SHA": "b" * 40,
             "CURRENT_BASE_SHA": "c" * 40, "CURRENT_PR_NUMBER": "13", "CURRENT_PR_STATE": "open",
             "CURRENT_BASE_REF": "master", "CURRENT_BASE_REPO": "lido-alexion/LidoPortfolio",
+            "LIVE_MASTER_SHA": "c" * 40, "LIVE_MASTER_REF": "master",
+            "LIVE_MASTER_REPO": "lido-alexion/LidoPortfolio",
             "CHECKED_OUT_PARENTS": "c" * 40 + " " + "b" * 40,
             "WORKFLOW_SHA": SHA, "CANDIDATE_SHA": SHA, "CHECKED_OUT_SHA": SHA,
             "CHANGES_RESULT": "success", "DEPLOYABLE": "true",
@@ -207,6 +211,9 @@ class ReadinessGateTests(unittest.TestCase):
         master = {
             "EVENT_NAME": "workflow_dispatch", "REF_NAME": "refs/heads/master",
             "CANDIDATE_SHA": SHA, "CHECKED_OUT_SHA": SHA, "WORKFLOW_SHA": SHA,
+            "LIVE_MASTER_SHA": SHA, "LIVE_MASTER_REF": "master",
+            "LIVE_MASTER_REPO": "lido-alexion/LidoPortfolio",
+            "GITHUB_REPOSITORY": "lido-alexion/LidoPortfolio",
             "DEPLOYABLE": "true", "BACKEND_APPLICABLE": "true",
             "FRONTEND_APPLICABLE": "true", "VPS_HEALTH_APPLICABLE": "false",
             "CI_WATCHER_APPLICABLE": "false", "BACKEND_RESULT": "success",
@@ -217,12 +224,22 @@ class ReadinessGateTests(unittest.TestCase):
         }
         self.assertTrue(readiness_allowed(master)[0])
         self.assertTrue(readiness_allowed({**master, "EVENT_NAME": "push"})[0])
+        for update in ({"LIVE_MASTER_SHA": "d" * 40}, {"LIVE_MASTER_SHA": ""},
+                       {"LIVE_MASTER_REF": "develop"}, {"LIVE_MASTER_REPO": "someone/else"}):
+            with self.subTest(update=update):
+                self.assertFalse(readiness_allowed({**master, **update})[0])
 
     def test_stale_or_mismatched_head_merge_and_checkout_fail(self):
         for update in ({"CURRENT_HEAD_SHA": "d" * 40},
                        {"CURRENT_BASE_SHA": "d" * 40},
                        {"CHECKED_OUT_SHA": "c" * 40},
                        {"CHECKED_OUT_PARENTS": "c" * 40 + " " + "d" * 40}):
+            with self.subTest(update=update):
+                self.assertFalse(self.readiness(**update))
+
+    def test_authoritative_master_ref_mismatch_unavailable_or_wrong_identity_fails_closed(self):
+        for update in ({"LIVE_MASTER_SHA": "d" * 40}, {"LIVE_MASTER_SHA": ""},
+                       {"LIVE_MASTER_REF": "develop"}, {"LIVE_MASTER_REPO": "someone/else"}):
             with self.subTest(update=update):
                 self.assertFalse(self.readiness(**update))
 
@@ -283,6 +300,9 @@ class ReadinessGateTests(unittest.TestCase):
         docs = {
             "EVENT_NAME": "push", "REF_NAME": "refs/heads/master", "CANDIDATE_SHA": SHA,
             "CHECKED_OUT_SHA": SHA, "WORKFLOW_SHA": SHA, "DEPLOYABLE": "false",
+            "LIVE_MASTER_SHA": SHA, "LIVE_MASTER_REF": "master",
+            "LIVE_MASTER_REPO": "lido-alexion/LidoPortfolio",
+            "GITHUB_REPOSITORY": "lido-alexion/LidoPortfolio",
             "BACKEND_APPLICABLE": "false", "FRONTEND_APPLICABLE": "false",
             "VPS_HEALTH_APPLICABLE": "false", "CI_WATCHER_APPLICABLE": "false",
             "BACKEND_RESULT": "skipped", "FRONTEND_RESULT": "skipped",

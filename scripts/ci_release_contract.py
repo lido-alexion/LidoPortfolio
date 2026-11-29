@@ -123,6 +123,13 @@ def readiness_allowed(values: dict[str, str]) -> tuple[bool, str]:
                 or values.get("CURRENT_BASE_REF") != "master"
                 or values.get("CURRENT_BASE_REPO") != values.get("GITHUB_REPOSITORY")):
             return False, "live pull request identity, state, draft status, or target is invalid"
+        master_ref_sha = values.get("LIVE_MASTER_SHA", "")
+        if not re.fullmatch(r"[0-9a-f]{40}", master_ref_sha):
+            return False, "authoritative master ref SHA is missing or invalid"
+        if values.get("LIVE_MASTER_REF") != "master" or values.get("LIVE_MASTER_REPO") != values.get("GITHUB_REPOSITORY"):
+            return False, "authoritative master ref identity is invalid"
+        if current_base != master_ref_sha:
+            return False, "pull request base snapshot is stale relative to authoritative master ref"
         if values.get("EVENT_HEAD_SHA") != current_head:
             return False, "event head is stale or differs from the current pull request head"
         if not re.fullmatch(r"[0-9a-f]{40}", candidate) or values.get("WORKFLOW_SHA") != candidate or checked_out != candidate:
@@ -136,6 +143,13 @@ def readiness_allowed(values: dict[str, str]) -> tuple[bool, str]:
             return False, "master candidate SHA is missing, invalid, or mismatched"
         if values.get("WORKFLOW_SHA") != candidate:
             return False, "workflow SHA does not match the checked out master candidate"
+        master_ref_sha = values.get("LIVE_MASTER_SHA", "")
+        if not re.fullmatch(r"[0-9a-f]{40}", master_ref_sha):
+            return False, "authoritative master ref SHA is missing or invalid"
+        if values.get("LIVE_MASTER_REF") != "master" or values.get("LIVE_MASTER_REPO") != values.get("GITHUB_REPOSITORY"):
+            return False, "authoritative master ref identity is invalid"
+        if candidate != master_ref_sha:
+            return False, "master candidate is stale relative to authoritative master ref"
     else:
         return False, f"unsupported event {event!r}"
     if values.get("DEPLOYABLE") not in {"true", "false"}:
