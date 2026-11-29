@@ -273,10 +273,27 @@ try {
     if (!isAdmin) {
         stage = 'dashboard_vps_health_investor_forbidden';
         const vpsHealthResponse = await page.evaluate(async () => {
+            // Match api.js: admin and investor tabs select distinct cookies,
+            // and versioned sessions require their signed selector on every API request.
+            const authContext = sessionStorage.getItem('stox_auth_session_context') === 'admin' ? 'admin' : 'investor';
+            const transitionId = localStorage.getItem('stox_auth_transition_id');
+            const generation = localStorage.getItem(`stox_auth_transition_generation_${authContext}`);
+            let lease = null;
+            try { lease = JSON.parse(localStorage.getItem(`stox_auth_transition_lease_${authContext}`) || 'null'); } catch { /* invalid auth state */ }
+            if (authContext !== 'investor'
+                || !/^[a-f0-9]{64}$/.test(transitionId || '')
+                || !/^[1-9][0-9]{0,18}$/.test(generation || '')
+                || !Number.isSafeInteger(lease?.expires)
+                || !/^[a-f0-9]{64}$/.test(lease?.signature || '')) return null;
+            const selector = `v2.${transitionId}.${lease.expires}.${lease.signature}.${generation}`;
             const response = await fetch('/api/v1/admin/vps-health', {
                 method: 'GET',
                 credentials: 'same-origin',
-                headers: { Accept: 'application/json' },
+                headers: {
+                    Accept: 'application/json',
+                    'X-Stox-Auth-Context': authContext,
+                    'X-Stox-Session-Selector': selector,
+                },
             });
             return response.status;
         });
