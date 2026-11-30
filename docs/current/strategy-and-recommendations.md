@@ -234,6 +234,12 @@ The full artifact envelope and registry format belong in [StoX Trading Artifacts
 
 **Current implementation anchors:** `StrategyArtifactRegistry`, `ArtifactRuntimeBindingResolver`, `TradingStrategy.active_version_id`, `TradingStrategy.reusable_artifact_id`, and `TradingStrategyVersion`.
 
+### Prospective recovery for an unmapped or mismatched Strategy pin
+
+An immutable historical Strategy version that does not resolve to its exact usable artifact/binding evidence stays fail-closed. Do not edit its hash, pin, or binding, and do not infer a replacement target from the latest or sole available artifact. Recovery is an explicit owner action for future use: open the Strategy in Artifact Library, create a new version Draft from the intended published Strategy version, review/edit the definition and exact dependencies, validate and publish it, then use **Upgrade binding** for the intended Portfolio and review the resulting binding status/reasons. The upgrade creates a new binding revision and current runtime Strategy version; older Strategy versions and their recorded recommendation/run evidence remain unchanged. Enable/use the prospective version only after readiness is clear and the owner confirms the intended definition.
+
+For diagnosis, inspect the Strategy Registry detail and its readiness/errors first, then the Artifact Library detail for the published version hash, exact dependencies, and Portfolio deployment usability state/reason codes. `blocked` binding state or unresolved readiness is not repaired by re-enabling the historical Strategy. If no owner-owned Library artifact or supported new-version path is available, use Strategy Registry **Export**, validate/import the reviewed portable definition as a new draft, and follow the normal publish/bind lifecycle; import alone does not publish or activate it. This workflow does not repair historical provenance or authorize any financial/trading action.
+
 ## 23. ML And Fundamentals Boundary
 
 Fundamentals and ML may enrich analysis, including configured score contribution or an explicit strategy gate where supported. They remain additive and explainable: deterministic screener, strategy, evaluation, eligibility, and recommendation semantics remain authoritative.
