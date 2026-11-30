@@ -247,6 +247,22 @@ class FundamentalInvestorSnapshotService
             ->orderBy('price_date')
             ->get(['price_date', 'adjusted_close_price']);
 
+        $eligiblePriceRows = $priceRows->filter(
+            fn ($row): bool => $row->adjusted_close_price !== null && (float) $row->adjusted_close_price > 0,
+        );
+        $epsByDate = $metricId === 'pe'
+            ? $this->fundamentals->ttmEpsSumsAtDates(
+                $stock,
+                $eligiblePriceRows->map(fn ($row) => Carbon::parse((string) $row->price_date))->all(),
+            )
+            : [];
+        $pbPsByDate = in_array($metricId, ['pb', 'ps'], true)
+            ? $this->fundamentals->pbAndPsAtDates(
+                $stock,
+                $eligiblePriceRows->mapWithKeys(fn ($row): array => [Carbon::parse((string) $row->price_date)->toDateString() => (float) $row->adjusted_close_price])->all(),
+            )
+            : [];
+
         $daily = [];
         foreach ($priceRows as $row) {
             $pit = Carbon::parse((string) $row->price_date);
@@ -254,10 +270,18 @@ class FundamentalInvestorSnapshotService
             if ($price === null || $price <= 0) {
                 continue;
             }
-            $computed = $this->fundamentals->metric($stock, $metricId, 'ttm', $pit, $price);
+            if ($metricId === 'pe') {
+                $eps = $epsByDate[$pit->toDateString()] ?? null;
+                $value = $eps !== null && $eps > 0 ? round($price / $eps, 6) : null;
+            } elseif (in_array($metricId, ['pb', 'ps'], true)) {
+                $value = $pbPsByDate[$pit->toDateString()][$metricId] ?? null;
+            } else {
+                $computed = $this->fundamentals->metric($stock, $metricId, 'ttm', $pit, $price);
+                $value = $computed['value'];
+            }
             $daily[] = [
                 'as_of' => $pit->toDateString(),
-                'value' => $computed['value'] !== null ? (float) $computed['value'] : null,
+                'value' => $value !== null ? (float) $value : null,
             ];
         }
 
