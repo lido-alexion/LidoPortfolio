@@ -658,10 +658,12 @@ test('admin profile exposes Google linking in admin context without investor por
     // entry instead of test code mutating private sessionStorage keys.
     await page.goto('/profile?auth_context=admin');
     await expect(page).toHaveURL(/\/profile\?auth_context=admin$/);
+    const adminGoogleConfig = await apiCall(page, '/api/auth/google/config', { context: 'admin', user: admin.id });
+    expect(adminGoogleConfig.status, JSON.stringify(adminGoogleConfig.body)).toBe(200);
+    expect(adminGoogleConfig.body).toEqual({ enabled: true, client_id: 'synthetic-client-418.apps.example.test' });
     await expect(page.getByRole('region', { name: 'Google sign-in settings' })).toBeVisible();
     await expect(page.getByLabel('Confirm your StoX password')).toBeVisible();
     expect((await apiCall(page, '/api/profile', { context: 'admin', user: admin.id })).status).toBe(200);
-    expect((await apiCall(page, '/api/auth/google/config', { context: 'admin', user: admin.id })).body.enabled).toBeTruthy();
     expect((await apiCall(page, '/api/auth/google/identity', { context: 'admin', user: admin.id })).body.linked).toBeFalsy();
     expect((await apiCall(page, '/api/portfolios', { context: 'admin', user: admin.id })).status).toBe(403);
 
