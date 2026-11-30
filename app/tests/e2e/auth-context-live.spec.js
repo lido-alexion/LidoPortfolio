@@ -653,11 +653,11 @@ test('admin profile exposes Google linking in admin context without investor por
         contentType: 'application/javascript',
         body: `window.google={accounts:{id:{initialize(o){window.__gisCallback=o.callback},renderButton(el){const b=document.createElement('button');b.textContent='Synthetic Google';el.appendChild(b)}}}};`,
     }));
-    await page.evaluate((adminId) => {
-        sessionStorage.setItem('stox_auth_session_context', 'admin');
-        sessionStorage.setItem('stox_auth_session_user_id', String(adminId));
-    }, admin.id);
-    await page.goto('/profile');
+    // Select the active account through the same explicit role URL the app
+    // offers, so AuthContext and API requests initialize from a real browser
+    // entry instead of test code mutating private sessionStorage keys.
+    await page.goto('/profile?auth_context=admin');
+    await expect(page).toHaveURL(/\/profile\?auth_context=admin$/);
     await expect(page.getByRole('region', { name: 'Google sign-in settings' })).toBeVisible();
     await expect(page.getByLabel('Confirm your StoX password')).toBeVisible();
     expect((await apiCall(page, '/api/profile', { context: 'admin', user: admin.id })).status).toBe(200);
@@ -673,11 +673,8 @@ test('admin profile exposes Google linking in admin context without investor por
     expect((await apiCall(page, '/api/auth/google/identity', { context: 'admin', user: admin.id })).body)
         .toMatchObject({ linked: true, email: 'admin@auth-e2e.example.test' });
 
-    await page.evaluate((investorId) => {
-        sessionStorage.setItem('stox_auth_session_context', 'investor');
-        sessionStorage.setItem('stox_auth_session_user_id', String(investorId));
-    }, investor.id);
-    await page.reload();
+    await page.goto('/profile?auth_context=investor');
+    await expect(page).toHaveURL(/\/profile\?auth_context=investor$/);
     await expect(page.getByRole('region', { name: 'Google sign-in settings' })).toBeVisible();
     expect((await apiCall(page, '/api/profile', { context: 'investor', user: investor.id })).status).toBe(200);
     expect((await apiCall(page, '/api/auth/google/config', { context: 'investor', user: investor.id })).body.enabled).toBeTruthy();
