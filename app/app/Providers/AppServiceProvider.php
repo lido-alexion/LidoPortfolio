@@ -54,12 +54,13 @@ class AppServiceProvider extends ServiceProvider
                 return new class extends \App\Services\GoogleOidcVerifier {
                     public function verify(string $token, string $expectedNonce): array
                     {
-                        if (! hash_equals('synthetic-google-token-418', $token)) {
+                        if (! in_array($token, ['synthetic-google-token-418', 'synthetic-google-admin-token-418'], true)) {
                             throw new \RuntimeException('Unknown synthetic Google fixture token.');
                         }
+                        $adminFixture = hash_equals('synthetic-google-admin-token-418', $token);
                         return [
-                            'sub' => 'fixture-google-investor-a',
-                            'email' => 'investor-a@auth-e2e.example.test',
+                            'sub' => $adminFixture ? 'fixture-google-admin' : 'fixture-google-investor-a',
+                            'email' => $adminFixture ? 'admin@auth-e2e.example.test' : 'investor-a@auth-e2e.example.test',
                             'email_verified' => true,
                             'nonce' => $expectedNonce,
                         ];

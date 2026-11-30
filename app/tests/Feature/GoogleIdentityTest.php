@@ -289,6 +289,38 @@ class GoogleIdentityTest extends TestCase
         $this->assertSame(0, DB::table('portfolio_profiles')->count());
     }
 
+    public function test_google_identity_is_isolated_between_admin_and_investor_contexts_and_admin_stays_out_of_investor_apis(): void
+    {
+        $admin = User::factory()->create(['email' => 'context-admin@example.test', 'is_admin' => true, 'password' => Hash::make('secret')]);
+        $investor = User::factory()->create(['email' => 'context-investor@example.test', 'is_admin' => false, 'password' => Hash::make('secret')]);
+        DB::table('google_identities')->insert([
+            'user_id' => $admin->id, 'issuer' => 'https://accounts.google.com', 'subject' => 'admin-context-subject',
+            'email_at_link' => $admin->email, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        $this->loginAsBrowser($admin);
+        $adminIdentity = $this->getJson('/api/auth/google/identity');
+        $this->assertSame(200, $adminIdentity->status(), $adminIdentity->getContent());
+        $adminIdentity->assertJsonPath('linked', true)->assertJsonPath('email', $admin->email);
+        $adminPortfolio = $this->getJson('/api/portfolios');
+        $this->assertSame(403, $adminPortfolio->status(), $adminPortfolio->getContent());
+    }
+
+    public function test_investor_identity_status_does_not_return_an_admins_linked_google_identity(): void
+    {
+        $admin = User::factory()->create(['email' => 'context-admin@example.test', 'is_admin' => true]);
+        $investor = User::factory()->create(['email' => 'context-investor@example.test', 'is_admin' => false, 'password' => Hash::make('secret')]);
+        DB::table('google_identities')->insert([
+            'user_id' => $admin->id, 'issuer' => 'https://accounts.google.com', 'subject' => 'admin-context-subject',
+            'email_at_link' => $admin->email, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        $this->loginAsBrowser($investor);
+        $this->getJson('/api/auth/google/identity')->assertOk()
+            ->assertJsonPath('linked', false)->assertJsonPath('email', null);
+        $this->getJson('/api/portfolios')->assertOk();
+    }
+
     public function test_google_cannot_sign_into_the_wrong_role_context_or_create_an_account(): void
     {
         $investor = User::factory()->create(['email' => 'admin@example.test', 'is_admin' => true]);

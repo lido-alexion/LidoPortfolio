@@ -639,6 +639,54 @@ test('versioned-session browser rejects an in-flight synthetic Google login supe
     await context.close();
 });
 
+test('admin profile exposes Google linking in admin context without investor portfolio access', async ({ browser }) => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto('/auth-blank.html');
+    const investor = await login(page, 'investor-a@auth-e2e.example.test');
+    const admin = await login(page, 'admin@auth-e2e.example.test', 'admin');
+    expect(investor.is_admin).toBeFalsy();
+    expect(admin.is_admin).toBeTruthy();
+
+    await page.route('https://accounts.google.com/gsi/client', route => route.fulfill({
+        status: 200,
+        contentType: 'application/javascript',
+        body: `window.google={accounts:{id:{initialize(o){window.__gisCallback=o.callback},renderButton(el){const b=document.createElement('button');b.textContent='Synthetic Google';el.appendChild(b)}}}};`,
+    }));
+    await page.evaluate((adminId) => {
+        sessionStorage.setItem('stox_auth_session_context', 'admin');
+        sessionStorage.setItem('stox_auth_session_user_id', String(adminId));
+    }, admin.id);
+    await page.goto('/profile');
+    await expect(page.getByRole('region', { name: 'Google sign-in settings' })).toBeVisible();
+    await expect(page.getByLabel('Confirm your StoX password')).toBeVisible();
+    expect((await apiCall(page, '/api/profile', { context: 'admin', user: admin.id })).status).toBe(200);
+    expect((await apiCall(page, '/api/auth/google/config', { context: 'admin', user: admin.id })).body.enabled).toBeTruthy();
+    expect((await apiCall(page, '/api/auth/google/identity', { context: 'admin', user: admin.id })).body.linked).toBeFalsy();
+    expect((await apiCall(page, '/api/portfolios', { context: 'admin', user: admin.id })).status).toBe(403);
+
+    await page.getByLabel('Confirm your StoX password').fill(password);
+    await page.getByRole('button', { name: 'Link Google account' }).click();
+    await page.getByRole('button', { name: 'Synthetic Google' }).waitFor();
+    await page.evaluate(() => window.__gisCallback({ credential: 'synthetic-google-admin-token-418' }));
+    await expect(page.getByText('Google sign-in linked to this account.')).toBeVisible();
+    expect((await apiCall(page, '/api/auth/google/identity', { context: 'admin', user: admin.id })).body)
+        .toMatchObject({ linked: true, email: 'admin@auth-e2e.example.test' });
+
+    await page.evaluate((investorId) => {
+        sessionStorage.setItem('stox_auth_session_context', 'investor');
+        sessionStorage.setItem('stox_auth_session_user_id', String(investorId));
+    }, investor.id);
+    await page.reload();
+    await expect(page.getByRole('region', { name: 'Google sign-in settings' })).toBeVisible();
+    expect((await apiCall(page, '/api/profile', { context: 'investor', user: investor.id })).status).toBe(200);
+    expect((await apiCall(page, '/api/auth/google/config', { context: 'investor', user: investor.id })).body.enabled).toBeTruthy();
+    expect((await apiCall(page, '/api/auth/google/identity', { context: 'investor', user: investor.id })).body)
+        .toMatchObject({ linked: true, email: 'investor-a@auth-e2e.example.test' });
+    expect((await apiCall(page, '/api/portfolios', { context: 'investor', user: investor.id })).status).toBe(200);
+    await context.close();
+});
+
 test('native UI login survives a stale Google bootstrap in another SPA request', async ({ browser }) => {
     const context = await browser.newContext();
     const page = await context.newPage();
