@@ -43,10 +43,17 @@ class ArtifactRuntimeBindingResolverTest extends TestCase
             $lifecycle->createNextDraft($v1, $owner, '1.1.0', $this->envelope(70)),
             $owner,
         );
+        $historicalHash = $legacyVersion->definition_hash;
+        $historicalConfig = $legacyVersion->config_json;
         $this->assertSame($v1->id, $resolver->forStrategyVersion($profile, $legacyVersion)->artifactVersion->id);
 
         $binding = app(ArtifactBindingService::class)->upgrade($binding, $v11, $owner, 0);
+        // A prospective owner upgrade may create a new current compatibility
+        // version; it must not rewrite the old version or make it resolve
+        // against the new artifact/binding revision.
         $this->assertNull($resolver->forStrategyVersion($profile, $legacyVersion));
+        $this->assertSame($historicalHash, $legacyVersion->fresh()->definition_hash);
+        $this->assertSame($historicalConfig, $legacyVersion->fresh()->config_json);
         $upgradedLegacyVersion = $strategy->fresh()->activeVersion()->firstOrFail();
         $this->assertSame($v11->id, $resolver->forStrategyVersion($profile, $upgradedLegacyVersion)->artifactVersion->id);
         $this->assertSame($binding->active_revision_id, $resolver->forStrategyVersion($profile, $upgradedLegacyVersion)->bindingRevision->id);
