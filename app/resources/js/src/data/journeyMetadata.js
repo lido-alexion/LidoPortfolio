@@ -261,6 +261,7 @@ export const JOURNEY_TOPICS = Object.freeze([
     "steps": [
       "Open a protected destination such as `/screeners` while signed out.",
       "StoX displays the Login form and keeps the requested destination for after authentication.",
+      "Choose Investor or Administrator above the form before entering credentials. The normal sign-in context is Investor; administrators can select their separate context explicitly.",
       "Enter the account email and password. Choose whether to remember the session on this device.",
       "Select Login.",
       "If authentication succeeds, StoX opens the protected destination that was requested."

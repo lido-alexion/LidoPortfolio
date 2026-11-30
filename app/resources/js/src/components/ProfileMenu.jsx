@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { userDisplayName } from '../utils/userDisplay';
 import ProfileAvatar from './ProfileAvatar';
 import ThemeToggle from './ThemeToggle';
+import { appUrl } from '../appBase';
 
 const LOGOUT_FAILURE_MESSAGE = 'Logout could not be confirmed. Your session may still be active. Please retry.';
 
@@ -16,6 +17,9 @@ export default function ProfileMenu({ user }) {
 
     const displayName = userDisplayName(user);
     const hasName = Boolean(user?.name?.trim());
+    const activeAccountLabel = user?.is_admin ? 'Administrator account' : 'Investor account';
+    const otherAccountLabel = user?.is_admin ? 'Investor' : 'Administrator';
+    const otherAccountContext = user?.is_admin ? 'investor' : 'admin';
 
     const handleLogout = async () => {
         if (logoutInFlight.current) return;
@@ -45,10 +49,12 @@ export default function ProfileMenu({ user }) {
                 }}
                 aria-expanded={isOpen}
                 aria-haspopup="true"
-                aria-label={`Profile menu for ${displayName}`}
+                aria-label={`Profile menu for ${displayName}, ${activeAccountLabel}`}
+                title={activeAccountLabel}
             >
                 <ProfileAvatar user={user} size={28} />
                 <span className="lido-profile-name">{displayName}</span>
+                <span className="lido-profile-context">{user?.is_admin ? 'Admin' : 'Investor'}</span>
             </button>
 
             {isOpen && (
@@ -82,6 +88,9 @@ export default function ProfileMenu({ user }) {
                                 <ProfileAvatar user={user} size={40} menu />
                             </div>
                             <div className="px-3 py-2">
+                                <div className="small text-muted" data-testid="active-account-context">
+                                    {activeAccountLabel}
+                                </div>
                                 <Link
                                     to="/profile"
                                     className="small fw-bold mb-0 d-block text-decoration-none lido-profile-account-link"
@@ -94,6 +103,18 @@ export default function ProfileMenu({ user }) {
                                 )}
                             </div>
                         </div>
+                        <a
+                            href={appUrl(`/?auth_context=${otherAccountContext}`)}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="dropdown-item py-2 small d-flex align-items-center"
+                            aria-label={`Open ${otherAccountLabel} account in a new tab`}
+                            onClick={() => setIsOpen(false)}
+                        >
+                            <span className="me-2" aria-hidden="true">↗</span>
+                            Open {otherAccountLabel} account in new tab
+                        </a>
+                        <hr className="dropdown-divider border-secondary my-1 opacity-25" />
                         <ThemeToggle />
                         <Link
                             to="/portfolios"

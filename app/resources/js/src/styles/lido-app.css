@@ -1850,6 +1850,16 @@ body {
     white-space: nowrap;
 }
 
+.lido-profile-context {
+    flex-shrink: 0;
+    padding: 0.12rem 0.38rem;
+    border: 1px solid currentColor;
+    border-radius: 999px;
+    font-size: 0.68rem;
+    line-height: 1.2;
+    opacity: 0.78;
+}
+
 .lido-portfolio-switcher-wrap {
     margin-left: 10px;
 }

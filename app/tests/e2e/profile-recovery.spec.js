@@ -43,7 +43,7 @@ for (const viewport of VIEWPORTS) {
         await expect(page.getByText('Profile temporarily unavailable.', { exact: true })).toBeVisible();
         await expect(page.getByLabel('Display name', { exact: true })).toHaveValue('Journey investor');
         await page.getByRole('button', { name: 'Save name', exact: true }).click();
-        await expect(page.getByRole('button', { name: 'Profile menu for Journey investor', exact: true })).toBeVisible();
+        await expect(page.getByRole('button', { name: 'Profile menu for Journey investor, Investor account', exact: true })).toBeVisible();
         await page.reload();
         await expect(page.getByLabel('Display name', { exact: true })).toHaveValue('Journey investor');
         await expect(page.getByLabel('Username', { exact: true })).toBeDisabled();

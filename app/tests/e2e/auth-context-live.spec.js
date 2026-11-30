@@ -463,6 +463,142 @@ test('real UI logout ends investor session and leaves the independent admin sess
     await context.close();
 });
 
+test('authenticated account menu opens the other role in a separate tab and normal tabs stay investor by default', async ({ browser }) => {
+    const context = await browser.newContext();
+    const adminTab = await context.newPage();
+
+    // Reproduce admin login from a genuinely logged-out UI entry, including
+    // the explicit role selector that must win over the normal investor default.
+    await adminTab.goto('/login?auth_context=admin');
+    await expect(adminTab.getByText('Administrator sign-in', { exact: true })).toBeVisible();
+    await adminTab.getByLabel('Email').fill('admin@auth-e2e.example.test');
+    await adminTab.getByLabel('Password').fill(password);
+    await adminTab.getByRole('button', { name: 'Login' }).click();
+    await expect(adminTab).toHaveURL(/\/settings\/users$/);
+    await expect(adminTab.getByRole('button', { name: /Profile menu for .*Administrator account/ })).toBeVisible();
+    await adminTab.reload();
+    expect((await apiCall(adminTab, '/api/auth/me', { context: 'admin' })).body.user.is_admin).toBeTruthy();
+    expect((await apiCall(adminTab, '/api/portfolios', { context: 'admin' })).status).toBe(403);
+
+    // From the signed-in admin UI, open investor sign-in without ending or
+    // replacing the administrator session. Authenticate through the real form.
+    await adminTab.getByRole('button', { name: /Profile menu for .*Administrator account/ }).click();
+    const investorPopupPromise = adminTab.waitForEvent('popup');
+    await adminTab.getByRole('link', { name: 'Open Investor account in a new tab' }).click();
+    const investorTab = await investorPopupPromise;
+    await expect(investorTab.getByText('Investor sign-in', { exact: true })).toBeVisible();
+    await investorTab.getByLabel('Email').fill('investor-a@auth-e2e.example.test');
+    await investorTab.getByLabel('Password').fill(password);
+    await investorTab.getByRole('button', { name: 'Login' }).click();
+    await expect(investorTab).toHaveURL(/\/$/);
+    await expect(investorTab.getByRole('button', { name: /Profile menu for .*Investor account/ })).toBeVisible();
+    const investor = (await apiCall(investorTab, '/api/auth/me')).body.user;
+    expect(investor.is_admin).toBeFalsy();
+    const investorPortfolios = await apiCall(investorTab, '/api/portfolios', { user: investor.id });
+    expect(investorPortfolios.status).toBe(200);
+    // Earlier journeys may rename A's default and delete its secondary
+    // portfolio in the shared disposable fixture. This menu test needs an
+    // owned portfolio, not a particular name or count; strict multi-portfolio
+    // coverage remains in the portfolio isolation journey above.
+    expect(investorPortfolios.body.data.length).toBeGreaterThan(0);
+    const investorPortfolioId = investorPortfolios.body.data[0].id;
+    // Named foreign portfolios deliberately return 404; the collection remains 403.
+    expect((await apiCall(adminTab, `/api/portfolios/${investorPortfolioId}`, { context: 'admin' })).status).toBe(404);
+
+    // A fresh ordinary browser tab selects investor, while the explicit role
+    // URL is the only thing that opens the admin context from that same UI.
+    const ordinaryTab = await context.newPage();
+    await ordinaryTab.goto('/');
+    await expect(ordinaryTab.getByRole('button', { name: /Profile menu for .*Investor account/ })).toBeVisible();
+    expect((await apiCall(ordinaryTab, '/api/auth/me')).body.user.id).toBe(investor.id);
+    await investorTab.reload();
+    expect((await apiCall(investorTab, '/api/auth/me')).body.user.id).toBe(investor.id);
+    expect((await apiCall(investorTab, `/api/portfolios/${investorPortfolioId}`, {
+        profile: investorPortfolioId, user: investor.id,
+    })).status).toBe(200);
+
+    // These pages have completed their assertions. Close their dashboard/admin
+    // polling before opening another full SPA tab so startup remains isolated
+    // from fixture work; the remaining admin session is checked through the
+    // second tab below.
+    await ordinaryTab.close();
+    await adminTab.close();
+
+    await investorTab.getByRole('button', { name: /Profile menu for .*Investor account/ }).click();
+    const adminPopupPromise = investorTab.waitForEvent('popup');
+    await investorTab.getByRole('link', { name: 'Open Administrator account in a new tab' }).click();
+    const secondAdminTab = await adminPopupPromise;
+    await expect(secondAdminTab.getByRole('button', { name: /Profile menu for .*Administrator account/ })).toBeVisible();
+    expect((await apiCall(secondAdminTab, '/api/auth/me', { context: 'admin' })).body.user.is_admin).toBeTruthy();
+    expect((await apiCall(secondAdminTab, '/api/portfolios', { context: 'admin' })).status).toBe(403);
+
+    // Logout in the investor tab is role-local and does not sign out admin.
+    await investorTab.getByRole('button', { name: /Profile menu for .*Investor account/ }).click();
+    const logoutNavigation = investorTab.waitForNavigation({ waitUntil: 'domcontentloaded' });
+    await investorTab.getByRole('button', { name: 'Logout' }).click();
+    await logoutNavigation;
+    await expect(investorTab.getByRole('button', { name: 'Login' })).toBeVisible();
+    expect((await apiCall(secondAdminTab, '/api/auth/me', { context: 'admin' })).status).toBe(200);
+    await context.close();
+});
+
+test('login role choice recovers from a verified role mismatch without disclosing roles for wrong credentials', async ({ browser }) => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto('/login');
+    await expect(page.getByRole('navigation', { name: 'Choose sign-in context' })).toBeVisible();
+
+    // Incorrect credentials keep the generic failure and do not reveal whether
+    // the account exists or which role it has.
+    await page.getByLabel('Email').fill('admin@auth-e2e.example.test');
+    await page.getByLabel('Password').fill('Incorrect-Disposable-Password!');
+    await page.getByRole('button', { name: 'Login' }).click();
+    await expect(page.getByRole('alert')).toContainText('The provided credentials are incorrect.');
+    await expect(page.getByRole('alert')).not.toContainText('matching sign-in context');
+    await expect(page.getByRole('link', { name: 'Continue to Administrator sign-in' })).toHaveCount(0);
+
+    // Correct credentials in the wrong explicit context return actionable
+    // recovery, then the same user can choose admin and authenticate normally.
+    await page.getByLabel('Password').fill(password);
+    await page.getByRole('button', { name: 'Login' }).click();
+    await expect(page.getByRole('alert')).toContainText('Use the matching sign-in context for this account.');
+    await page.getByRole('link', { name: 'Continue to Administrator sign-in' }).click();
+    await expect(page).toHaveURL(/\/login\?auth_context=admin$/);
+    await page.getByLabel('Email').fill('admin@auth-e2e.example.test');
+    await page.getByLabel('Password').fill(password);
+    await page.getByRole('button', { name: 'Login' }).click();
+    await expect(page).toHaveURL(/\/settings\/users$/);
+    await expect(page.getByRole('button', { name: /Profile menu for .*Administrator account/ })).toBeVisible();
+
+    // The opposite entry direction follows the same explicit choice and keeps
+    // administrator credentials from silently switching the active context.
+    await page.getByRole('button', { name: /Profile menu for .*Administrator account/ }).click();
+    const investorPopupPromise = page.waitForEvent('popup');
+    await page.getByRole('link', { name: 'Open Investor account in a new tab' }).click();
+    const investorPage = await investorPopupPromise;
+    await investorPage.getByLabel('Email').fill('investor-a@auth-e2e.example.test');
+    await investorPage.getByLabel('Password').fill(password);
+    await investorPage.getByRole('button', { name: 'Login' }).click();
+    await expect(investorPage).toHaveURL(/\/$/);
+    await expect(investorPage.getByRole('button', { name: /Profile menu for .*Investor account/ })).toBeVisible();
+    const isolatedContext = await browser.newContext();
+    const wrongInvestorContext = await isolatedContext.newPage();
+    await wrongInvestorContext.goto('/login?auth_context=admin');
+    await wrongInvestorContext.getByLabel('Email').fill('investor-a@auth-e2e.example.test');
+    await wrongInvestorContext.getByLabel('Password').fill(password);
+    await wrongInvestorContext.getByRole('button', { name: 'Login' }).click();
+    await expect(wrongInvestorContext.getByRole('alert')).toContainText('Use the matching sign-in context for this account.');
+    await wrongInvestorContext.getByRole('link', { name: 'Continue to Investor sign-in' }).click();
+    await expect(wrongInvestorContext).toHaveURL(/\/login\?auth_context=investor$/);
+    await wrongInvestorContext.getByLabel('Email').fill('investor-a@auth-e2e.example.test');
+    await wrongInvestorContext.getByLabel('Password').fill(password);
+    await wrongInvestorContext.getByRole('button', { name: 'Login' }).click();
+    await expect(wrongInvestorContext).toHaveURL(/\/$/);
+    await expect(wrongInvestorContext.getByRole('button', { name: /Profile menu for .*Investor account/ })).toBeVisible();
+    await isolatedContext.close();
+    await context.close();
+});
+
 test('versioned-session browser rejects an in-flight synthetic Google login superseded by native login', async ({ browser }) => {
     const context = await browser.newContext();
     const googleTab = await context.newPage();
