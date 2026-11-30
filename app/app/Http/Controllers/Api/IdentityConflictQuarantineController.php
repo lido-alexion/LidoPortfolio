@@ -16,7 +16,7 @@ use Illuminate\Validation\ValidationException;
 class IdentityConflictQuarantineController extends Controller
 {
     /** Raw evidence cap leaves ample room under the verified 8 MiB request body limit. */
-    private const MAX_LEGACY_EVIDENCE_BYTES = 1_400_000;
+    private const MAX_LEGACY_EVIDENCE_BYTES = 1_500_000;
 
     public function index(): JsonResponse
     {
@@ -88,7 +88,7 @@ class IdentityConflictQuarantineController extends Controller
             $package = $builtEvidence['package'];
             $totalEvidenceBytes = strlen($sourceBytes) + array_sum(array_map(fn ($document) => strlen($document['bytes']), $builtEvidence['documents']));
             if ($totalEvidenceBytes > self::MAX_LEGACY_EVIDENCE_BYTES) {
-                throw ValidationException::withMessages(['source_file' => ['Combined original source and circular evidence exceeds the 1,400,000-byte upload limit.']]);
+                throw ValidationException::withMessages(['source_file' => ['Combined original source and circular evidence exceeds the 1,500,000-byte upload limit.']]);
             }
             $package['admin_attested_official_evidence_reviewed'] = true;
             $packageSha = \App\Services\LegacyIdentityEvidenceRecoveryService::packageDigest($package);

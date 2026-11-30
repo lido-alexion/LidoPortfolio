@@ -121,28 +121,148 @@ class IdentityConflictLegacyEvidenceAttachmentTest extends TestCase
         $this->assertDatabaseCount('portfolio_identity_conflict_evidence_reviews', 0);
     }
 
-    public function test_attachment_rejects_evidence_over_host_compatible_combined_upload_cap(): void
+    public function test_attachment_rejects_one_byte_over_cap_without_any_evidence_writes(): void
     {
         $stock = $this->vglStock();
         [$csv, $rowSha] = $this->sourceCsv();
         $quarantine = $this->legacyQuarantine($stock, $csv);
         $admin = $this->createAdminUser();
-        $payload = $this->attachmentPayload($csv, $rowSha);
-        $oversizedPdf = "%PDF-1.7\n".str_repeat('x', 500 * 1024);
-        $payload['official_evidence'] = [];
-        for ($index = 0; $index < 3; $index++) {
-            $payload['official_evidence'][] = [
-                'url' => "https://nsearchives.nseindia.com/content/circulars/test-{$index}.pdf",
-                'sha256' => hash('sha256', $oversizedPdf),
-                'file' => UploadedFile::fake()->createWithContent("test-{$index}.pdf", $oversizedPdf),
+        $targetBytes = 1_500_001;
+        $remaining = $targetBytes - strlen($csv);
+        $baseSize = intdiv($remaining, 4);
+        $sizes = [$baseSize, $baseSize, $baseSize, $remaining - (3 * $baseSize)];
+        $documents = [];
+        foreach ($sizes as $index => $size) {
+            $prefix = "%PDF-1.7\none-byte-over-{$index}\n";
+            $bytes = $prefix.str_repeat(chr(90 - $index), $size - strlen($prefix));
+            $this->assertLessThanOrEqual(512 * 1024, strlen($bytes));
+            $documents[] = [
+                'url' => "https://nsearchives.nseindia.com/content/circulars/over-{$index}.pdf",
+                'sha256' => hash('sha256', $bytes),
+                'bytes' => $bytes,
+                'file' => UploadedFile::fake()->createWithContent("over-{$index}.pdf", $bytes),
             ];
         }
+        $this->assertSame($targetBytes, strlen($csv) + array_sum(array_map(fn (array $doc) => strlen($doc['bytes']), $documents)));
+        $payload = [
+            'source_file' => UploadedFile::fake()->createWithContent('original.csv', $csv),
+            'source_sha256' => hash('sha256', $csv),
+            'source_record_number' => 2,
+            'source_record_sha256' => $rowSha,
+            'official_evidence_reviewed' => '1',
+            'official_evidence' => array_map(fn (array $doc) => [
+                'url' => $doc['url'], 'sha256' => $doc['sha256'], 'file' => $doc['file'],
+            ], $documents),
+            'review_note' => 'Synthetic one-byte-over fixture proves rejection without writes.',
+        ];
 
         $this->actingAs($admin)->post($this->url($quarantine), $payload)->assertUnprocessable()
             ->assertJsonValidationErrors('source_file');
         $this->assertDatabaseCount('portfolio_identity_source_revisions', 0);
         $this->assertDatabaseCount('portfolio_identity_conflict_evidence_reviews', 0);
+        $this->assertDatabaseCount('portfolio_identity_official_evidence_documents', 0);
+        $this->assertDatabaseCount('portfolio_identity_evidence_review_documents', 0);
         $this->assertNull($quarantine->fresh()->resolved_at);
+    }
+
+    public function test_attachment_accepts_four_document_package_within_narrowly_raised_raw_cap_and_preserves_bytes(): void
+    {
+        $stock = $this->vglStock();
+        [$csv, $rowSha] = $this->sourceCsv();
+        $quarantine = $this->legacyQuarantine($stock, $csv, true);
+        $admin = $this->createAdminUser();
+
+        // Fabricated PDFs only. Match the owner-ledger package total without
+        // reading or substituting any supplied original bytes.
+        $targetBytes = 1_428_597;
+        $remaining = $targetBytes - strlen($csv);
+        $baseSize = intdiv($remaining, 4);
+        $sizes = [$baseSize, $baseSize, $baseSize, $remaining - (3 * $baseSize)];
+        $documents = [];
+        foreach ($sizes as $index => $size) {
+            $prefix = "%PDF-1.7\nsynthetic-{$index}\n";
+            $bytes = $prefix.str_repeat(chr(65 + $index), $size - strlen($prefix));
+            $documents[] = [
+                'url' => "https://nsearchives.nseindia.com/content/circulars/synthetic-{$index}.pdf",
+                'sha256' => hash('sha256', $bytes),
+                'bytes' => $bytes,
+                'file' => UploadedFile::fake()->createWithContent("synthetic-{$index}.pdf", $bytes),
+            ];
+        }
+        $this->assertSame($targetBytes, strlen($csv) + array_sum(array_map(fn (array $doc) => strlen($doc['bytes']), $documents)));
+        $this->assertLessThanOrEqual(512 * 1024, max(array_map(fn (array $doc) => strlen($doc['bytes']), $documents)));
+
+        $payload = [
+            'source_file' => UploadedFile::fake()->createWithContent('original.csv', $csv),
+            'source_sha256' => hash('sha256', $csv),
+            'source_record_number' => 2,
+            'source_record_sha256' => $rowSha,
+            'official_evidence_reviewed' => '1',
+            'official_evidence' => array_map(fn (array $doc) => [
+                'url' => $doc['url'], 'sha256' => $doc['sha256'], 'file' => $doc['file'],
+            ], $documents),
+            'review_note' => 'Synthetic four-document package exercises bounded attachment sizing.',
+        ];
+
+        $this->actingAs($admin)->post($this->url($quarantine), $payload)->assertCreated();
+        $review = DB::table('portfolio_identity_conflict_evidence_reviews')->firstOrFail();
+        $this->assertSame($admin->id, (int) $review->reviewed_by);
+        $this->assertSame(4, DB::table('portfolio_identity_evidence_review_documents')->where('review_id', $review->id)->count());
+        $source = DB::table('portfolio_identity_source_revisions')->where('id', $review->source_revision_id)->firstOrFail();
+        $this->assertSame($csv, $source->source_bytes);
+        foreach ($documents as $expected) {
+            $stored = DB::table('portfolio_identity_official_evidence_documents')->where('sha256', $expected['sha256'])->firstOrFail();
+            $this->assertSame($expected['bytes'], base64_decode((string) $stored->document_bytes_base64, true));
+        }
+        $this->assertNull($quarantine->fresh()->resolved_at);
+        $this->assertArrayHasKey($stock->id, app(DataQualityGuardService::class)->blockedStockIdMap([$stock->id]));
+    }
+
+    public function test_attachment_accepts_exact_1500000_byte_boundary(): void
+    {
+        $stock = $this->vglStock();
+        [$csv, $rowSha] = $this->sourceCsv();
+        $quarantine = $this->legacyQuarantine($stock, $csv, true);
+        $admin = $this->createAdminUser();
+        $targetBytes = 1_500_000;
+        $remaining = $targetBytes - strlen($csv);
+        $baseSize = intdiv($remaining, 4);
+        $sizes = [$baseSize, $baseSize, $baseSize, $remaining - (3 * $baseSize)];
+        $documents = [];
+        foreach ($sizes as $index => $size) {
+            $prefix = "%PDF-1.7\nexact-boundary-{$index}\n";
+            $bytes = $prefix.str_repeat(chr(75 + $index), $size - strlen($prefix));
+            $this->assertLessThanOrEqual(512 * 1024, strlen($bytes));
+            $documents[] = [
+                'url' => "https://nsearchives.nseindia.com/content/circulars/boundary-{$index}.pdf",
+                'sha256' => hash('sha256', $bytes),
+                'bytes' => $bytes,
+                'file' => UploadedFile::fake()->createWithContent("boundary-{$index}.pdf", $bytes),
+            ];
+        }
+        $this->assertSame($targetBytes, strlen($csv) + array_sum(array_map(fn (array $doc) => strlen($doc['bytes']), $documents)));
+        $payload = [
+            'source_file' => UploadedFile::fake()->createWithContent('original.csv', $csv),
+            'source_sha256' => hash('sha256', $csv),
+            'source_record_number' => 2,
+            'source_record_sha256' => $rowSha,
+            'official_evidence_reviewed' => '1',
+            'official_evidence' => array_map(fn (array $doc) => [
+                'url' => $doc['url'], 'sha256' => $doc['sha256'], 'file' => $doc['file'],
+            ], $documents),
+            'review_note' => 'Synthetic exact-boundary package verifies the documented byte limit.',
+        ];
+
+        $this->actingAs($admin)->post($this->url($quarantine), $payload)->assertCreated();
+        $review = DB::table('portfolio_identity_conflict_evidence_reviews')->firstOrFail();
+        $this->assertSame($admin->id, (int) $review->reviewed_by);
+        $this->assertSame(4, DB::table('portfolio_identity_evidence_review_documents')->where('review_id', $review->id)->count());
+        foreach ($documents as $expected) {
+            $stored = DB::table('portfolio_identity_official_evidence_documents')->where('sha256', $expected['sha256'])->firstOrFail();
+            $this->assertSame($expected['bytes'], base64_decode((string) $stored->document_bytes_base64, true));
+        }
+        $this->assertNull($quarantine->fresh()->resolved_at);
+        $this->assertArrayHasKey($stock->id, app(DataQualityGuardService::class)->blockedStockIdMap([$stock->id]));
     }
 
     public function test_attachment_fails_closed_for_wrong_stock_or_ambiguous_duplicate_source_rows(): void
