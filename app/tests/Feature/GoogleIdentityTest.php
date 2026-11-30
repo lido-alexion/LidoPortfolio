@@ -72,6 +72,40 @@ class GoogleIdentityTest extends TestCase
         $this->postJson('/api/auth/google/login', ['credential' => 'fake', 'challenge_id' => str_repeat('x', 40)])->assertUnprocessable();
     }
 
+    public function test_google_config_is_available_to_guests_investors_and_admins_without_portfolio_resolution(): void
+    {
+        $this->getJson('/api/auth/google/config')->assertOk()
+            ->assertExactJson(['enabled' => true, 'client_id' => 'fixture-client.apps.googleusercontent.com']);
+
+        $investor = User::factory()->create(['is_admin' => false]);
+        $this->actingAs($investor)->withHeader('X-Stox-Auth-Context', 'investor')
+            ->getJson('/api/auth/google/config')->assertOk()->assertJsonPath('enabled', true);
+
+        $admin = User::factory()->create(['is_admin' => true]);
+        $this->actingAs($admin)->withHeader('X-Stox-Auth-Context', 'admin')
+            ->getJson('/api/auth/google/config')->assertOk()
+            ->assertExactJson(['enabled' => true, 'client_id' => 'fixture-client.apps.googleusercontent.com']);
+
+        // The same globally appended middleware must continue to bar admins
+        // from investor portfolio APIs.
+        $this->getJson('/api/portfolios')->assertForbidden()
+            ->assertJsonPath('message', 'Investor application access is not available to Admin accounts.');
+    }
+
+    public function test_admin_google_account_endpoints_reach_auth_and_csrf_guards_without_investor_portfolio_access(): void
+    {
+        $admin = User::factory()->create(['is_admin' => true]);
+        $this->actingAs($admin)->withHeader('X-Stox-Auth-Context', 'admin');
+
+        $this->postJson('/api/auth/google/challenge')->assertOk()->assertJsonPath('enabled', true);
+        $this->getJson('/api/auth/google/identity')->assertOk()->assertJsonPath('linked', false);
+        // Invalid/missing request data reaches controller validation (422),
+        // proving the admin request was not rejected by portfolio middleware.
+        $this->postJson('/api/auth/google/link')->assertUnprocessable();
+        $this->deleteJson('/api/auth/google/link')->assertUnprocessable();
+        $this->postJson('/api/auth/google/login')->assertUnprocessable();
+    }
+
     public function test_google_sign_in_matches_existing_account_only_after_password_proof_then_uses_subject(): void
     {
         $user = User::factory()->create(['email' => 'Investor@example.test', 'password' => Hash::make('local-secret')]);
