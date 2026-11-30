@@ -26,7 +26,7 @@ class BhavcopyStockMatcher
 
     public function match(Collection $stocks, array $rows, string $exchange): array
     {
-        $byPrimary = $byIsin = $conflicts = [];
+        $byPrimary = $byIsin = $conflicts = $conflictEvidence = $conflictEvidenceTruncated = [];
         foreach ($stocks as $stock) {
             if (strtoupper((string) $stock->exchange) !== $exchange) {
                 continue;
@@ -73,6 +73,7 @@ class BhavcopyStockMatcher
             if (count($candidates) !== 1 || count($isin) > 1 || $all->count() > 1) {
                 foreach ($all as $candidate) {
                     $conflicts[(int) $candidate->id] = 'ambiguous_identity';
+                    $this->appendConflictEvidence($conflictEvidence, $conflictEvidenceTruncated, (int) $candidate->id, $this->identityEvidence($candidate, $row));
                 }
                 $unmatched++;
                 continue;
@@ -82,6 +83,7 @@ class BhavcopyStockMatcher
             $knownIsin = strtoupper(trim((string) $stock->isin));
             if (($knownIsin !== '' && $knownIsin !== $canonicalIsin) || isset($matches[$id])) {
                 $conflicts[$id] = 'conflicting_identity_or_rows';
+                $this->appendConflictEvidence($conflictEvidence, $conflictEvidenceTruncated, $id, $this->identityEvidence($stock, $row));
                 unset($matches[$id]);
                 continue;
             }
@@ -98,8 +100,30 @@ class BhavcopyStockMatcher
 
         return [
             'rows_by_stock_id' => $matches, 'conflicts' => $conflicts,
+            'conflict_evidence' => $conflictEvidence,
+            'conflict_evidence_truncated' => $conflictEvidenceTruncated,
             'unmatched_rows' => $unmatched, 'historical_stock_ids' => array_keys(array_intersect_key($historical, $matches)),
         ];
+    }
+
+    private function identityEvidence(Stock $stock, array $row): array
+    {
+        return [
+            'canonical' => ['symbol' => (string) $stock->symbol, 'series' => (string) $stock->series, 'isin' => (string) $stock->isin],
+            'observed' => [
+                'symbol' => (string) ($row['symbol'] ?? ''), 'series' => (string) ($row['series'] ?? ''),
+                'isin' => (string) ($row['isin'] ?? ''), 'source_instrument_id' => (string) ($row['instrument_id'] ?? ''),
+            ],
+        ];
+    }
+
+    private function appendConflictEvidence(array &$evidence, array &$truncated, int $stockId, array $item): void
+    {
+        if (count($evidence[$stockId] ?? []) >= 10) {
+            $truncated[$stockId] = true;
+            return;
+        }
+        $evidence[$stockId][] = $item;
     }
 
     private function nseIdentity(Stock $stock): array

@@ -6,6 +6,7 @@ import { userDisplayName, userInitial } from '../utils/userDisplay';
 import { profilePhotoUrl } from '../utils/profilePhotoUrl';
 import { useGuidedTour } from '../guidedTour/GuidedTourProvider';
 import { t } from '../i18n';
+import GoogleIdentitySettings from '../components/GoogleIdentitySettings';
 
 const PROFILE_PHOTO_SIZE_PX = 360;
 
@@ -267,6 +268,8 @@ export default function ProfilePage() {
                     </div>
                 </div>
             </form>
+
+            <GoogleIdentitySettings />
 
             <form className="card" onSubmit={savePassword}>
                 <div className="card-header">

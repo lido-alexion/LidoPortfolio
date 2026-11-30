@@ -145,6 +145,8 @@ class KiteCurrentQuantityComparisonTest extends TestCase
         $this->assertSame(1, $this->invokeCommand($user, $profile));
         $report = json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR);
         $this->assertFalse($report['passed']);
+        $this->assertSame('broker_validation', $report['stage']);
+        $this->assertSame('catalog_match_missing', $report['reason_code']);
         $this->assertArrayNotHasKey('counts', $report);
         $this->assertStringNotContainsString('UNKNOWN', Artisan::output());
     }
@@ -212,6 +214,11 @@ class KiteCurrentQuantityComparisonTest extends TestCase
         [$user, $profile] = $this->fixture();
         Stock::query()->create(['symbol' => 'SYNTH-BSE', 'exchange' => 'BSE', 'name' => 'Synthetic duplicate', 'isin' => 'US0378331005']);
         $this->assertSame(1, $this->invokeCommand($user, $profile));
+        $output = Artisan::output();
+        $report = json_decode($output, true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame('catalog_match_ambiguous', $report['reason_code']);
+        $this->assertStringNotContainsString('US0378331005', $output);
+        $this->assertStringNotContainsString('SYNTH', $output);
     }
 
     public function test_full_catalog_larger_than_five_thousand_is_supported(): void

@@ -1,4 +1,4 @@
-import { allowProductionSmokeRequest, createTransientWelcomeSkipGate, neutralizeProductionSmokeRequest, productionSmokeBlockReason, transientWelcomeSkipPayload } from './productionSmokePolicy.js';
+import { allowProductionSmokeRequest, createLoginTransitionGate, createTransientWelcomeSkipGate, neutralizeProductionSmokeRequest, productionSmokeBlockReason, transientWelcomeSkipPayload } from './productionSmokePolicy.js';
 import { readOnlyReviewHeading } from './productionSmokeSelectors.js';
 import { captureKiteMenuHitTest, createComboPreferenceLifecycleCapture, createGuidedTourResponseCapture, readGuidedTourPayload, safeAuthenticatedSmokeStage, waitForPresetChartGeometry } from './productionSmokeDiagnostics.js';
 
@@ -32,11 +32,13 @@ try {
     });
     page.setDefaultTimeout(20_000);
     let login = true;
+    let nativeLoginSubmitted = false;
     let blocked = false;
     let welcomeSkipUiActionInProgress = false;
     let welcomeSkipFulfilledLocally = false;
     let welcomeSkipRequest = null;
     let welcomeSkipResponsePayload = null;
+    const claimLoginTransition = createLoginTransitionGate(baseURL);
     const claimWelcomeSkipRequest = createTransientWelcomeSkipGate(baseURL);
     await page.route('**/*', async route => {
         const request = route.request();
@@ -59,6 +61,7 @@ try {
                 body: JSON.stringify({ data: welcomeSkipResponsePayload }),
             });
         }
+        if (claimLoginTransition(method, url, request.postData(), { login: login && nativeLoginSubmitted })) return route.continue();
         if (!allowProductionSmokeRequest(method, url, baseURL, { login })) {
             blocked = true;
             blockedReasons.add(productionSmokeBlockReason(method, url, baseURL));
@@ -71,6 +74,7 @@ try {
     if (!response?.ok()) throw new Error();
     await page.getByLabel('Email').fill(email);
     await page.getByLabel('Password').fill(password);
+    nativeLoginSubmitted = true;
     await page.getByRole('button', { name: 'Login', exact: true }).click();
     await page.getByRole('heading', { name: 'Login', exact: true }).waitFor({ state: 'hidden', timeout: 30_000 });
     login = false;
@@ -269,10 +273,27 @@ try {
     if (!isAdmin) {
         stage = 'dashboard_vps_health_investor_forbidden';
         const vpsHealthResponse = await page.evaluate(async () => {
+            // Match api.js: admin and investor tabs select distinct cookies,
+            // and versioned sessions require their signed selector on every API request.
+            const authContext = sessionStorage.getItem('stox_auth_session_context') === 'admin' ? 'admin' : 'investor';
+            const transitionId = localStorage.getItem('stox_auth_transition_id');
+            const generation = localStorage.getItem(`stox_auth_transition_generation_${authContext}`);
+            let lease = null;
+            try { lease = JSON.parse(localStorage.getItem(`stox_auth_transition_lease_${authContext}`) || 'null'); } catch { /* invalid auth state */ }
+            if (authContext !== 'investor'
+                || !/^[a-f0-9]{64}$/.test(transitionId || '')
+                || !/^[1-9][0-9]{0,18}$/.test(generation || '')
+                || !Number.isSafeInteger(lease?.expires)
+                || !/^[a-f0-9]{64}$/.test(lease?.signature || '')) return null;
+            const selector = `v2.${transitionId}.${lease.expires}.${lease.signature}.${generation}`;
             const response = await fetch('/api/v1/admin/vps-health', {
                 method: 'GET',
                 credentials: 'same-origin',
-                headers: { Accept: 'application/json' },
+                headers: {
+                    Accept: 'application/json',
+                    'X-Stox-Auth-Context': authContext,
+                    'X-Stox-Session-Selector': selector,
+                },
             });
             return response.status;
         });

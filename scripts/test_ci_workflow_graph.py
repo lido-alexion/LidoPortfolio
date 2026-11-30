@@ -61,6 +61,8 @@ class WorkflowGraphTests(unittest.TestCase):
         self.assertEqual(JOBS["readiness"]["permissions"], {"contents": "read", "pull-requests": "read"})
         command = "\n".join(step.get("run", "") for step in JOBS["readiness"]["steps"])
         self.assertIn("/pulls/$PR_NUMBER", command)
+        self.assertIn("/branches/master", command)
+        self.assertIn("LIVE_MASTER_SHA", command)
         self.assertIn("ci_release_contract.py readiness", command)
         self.assertIn('git rev-parse HEAD', command)
         self.assertIn('git show -s --format=%P HEAD', command)

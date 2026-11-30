@@ -37,25 +37,30 @@ class SessionManagementService
 
     public function destroyOtherSessions(int $userId, string $currentSessionId): int
     {
-        return DB::table(config('session.table', 'sessions'))
-            ->where('user_id', $userId)
-            ->where('id', '!=', $currentSessionId)
-            ->delete();
+        return DB::transaction(function () use ($userId, $currentSessionId): int {
+            $ids = DB::table(config('session.table', 'sessions'))->where('user_id', $userId)
+                ->where('id', '!=', $currentSessionId)->pluck('id')->all();
+            $deleted = DB::table(config('session.table', 'sessions'))->whereIn('id', $ids)->delete();
+            $this->revokeRememberCredentialsForSessions($userId, $ids);
+            return $deleted;
+        });
     }
 
     public function destroyAllSessions(int $userId): int
     {
-        return DB::table(config('session.table', 'sessions'))
-            ->where('user_id', $userId)
-            ->delete();
+        return DB::transaction(function () use ($userId): int {
+            $ids = DB::table(config('session.table', 'sessions'))->where('user_id', $userId)->pluck('id')->all();
+            $deleted = DB::table(config('session.table', 'sessions'))->where('user_id', $userId)->delete();
+            $this->revokeRememberCredentialsForSessions($userId, $ids);
+            DB::table('auth_remember_credentials')->where('user_id', $userId)
+                ->whereNull('revoked_at')->update(['revoked_at' => now(), 'updated_at' => now()]);
+            return $deleted;
+        });
     }
 
     public function destroyTargetSession(int $userId, string $sessionId): bool
     {
-        return DB::table(config('session.table', 'sessions'))
-            ->where('user_id', $userId)
-            ->where('id', $sessionId)
-            ->delete() > 0;
+        return $this->destroySession($userId, $sessionId, '');
     }
 
     public function destroySession(int $userId, string $sessionId, string $currentSessionId): bool
@@ -64,10 +69,12 @@ class SessionManagementService
             return false;
         }
 
-        return DB::table(config('session.table', 'sessions'))
-            ->where('user_id', $userId)
-            ->where('id', $sessionId)
-            ->delete() > 0;
+        return DB::transaction(function () use ($userId, $sessionId): bool {
+            $deleted = DB::table(config('session.table', 'sessions'))
+                ->where('user_id', $userId)->where('id', $sessionId)->delete() > 0;
+            if ($deleted) $this->revokeRememberCredentialsForSessions($userId, [$sessionId]);
+            return $deleted;
+        });
     }
 
     /**
@@ -94,6 +101,17 @@ class SessionManagementService
     {
         $user->setRememberToken(Str::random(60));
         $user->save();
+        DB::table('auth_remember_credentials')->where('user_id', $user->id)
+            ->whereNull('revoked_at')->update(['revoked_at' => now(), 'updated_at' => now()]);
+    }
+
+    /** Revoke only device recallers bound to the sessions being removed. */
+    private function revokeRememberCredentialsForSessions(int $userId, array $sessionIds): void
+    {
+        if ($sessionIds === []) return;
+        $hashes = array_map(static fn (string $id): string => hash('sha256', $id), $sessionIds);
+        DB::table('auth_remember_credentials')->where('user_id', $userId)->whereIn('session_hash', $hashes)
+            ->whereNull('revoked_at')->update(['revoked_at' => now(), 'updated_at' => now()]);
     }
 
     protected function describeUserAgent(?string $userAgent): string

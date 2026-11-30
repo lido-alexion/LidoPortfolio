@@ -48,4 +48,14 @@ class AuthCsrfLoginTest extends TestCase
 
         $this->assertAuthenticatedAs($user);
     }
+
+    public function test_same_origin_csrf_bootstrap_starts_session_without_origin_headers(): void
+    {
+        $response = $this->withoutHeader('Origin')->withoutHeader('Referer')
+            ->getJson('/api/auth/csrf-token')
+            ->assertOk();
+
+        $this->assertNotEmpty($response->json('token'));
+        $this->assertNotNull($response->getCookie(config('session.cookie'), false));
+    }
 }

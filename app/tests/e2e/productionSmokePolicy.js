@@ -8,6 +8,32 @@ export function allowProductionSmokeRequest(method, url, baseUrl, { login = fals
     return ['/api/logs/frontend', '/api/telemetry', '/api/telemetry/route-view', '/api/telemetry/otlp/v1/traces'].includes(target.pathname);
 }
 
+/** Allow only the native login protocol's one-use transition bootstrap. */
+export function allowLoginTransitionRequest(method, url, baseUrl, body, { login = false } = {}) {
+    if (login !== true || method !== 'POST') return false;
+    try {
+        const target = new URL(url);
+        const base = new URL(baseUrl);
+        if (target.origin !== base.origin || target.pathname !== '/api/auth/transition' || target.search || target.hash) return false;
+        const data = JSON.parse(body);
+        return data !== null && typeof data === 'object' && !Array.isArray(data)
+            && Object.keys(data).length === 1 && typeof data.transition_id === 'string'
+            && /^[a-f0-9]{64}$/.test(data.transition_id);
+    } catch {
+        return false;
+    }
+}
+
+/** Claim the login transition once, so concurrent or retried writes stay blocked. */
+export function createLoginTransitionGate(baseUrl) {
+    let claimed = false;
+    return (method, url, body, { login = false } = {}) => {
+        if (claimed || !allowLoginTransitionRequest(method, url, baseUrl, body, { login })) return false;
+        claimed = true;
+        return true;
+    };
+}
+
 
 /** Only the known automatic welcome counter is answered locally during smoke setup. */
 export function neutralizeProductionSmokeRequest(method, url, baseUrl, body) {

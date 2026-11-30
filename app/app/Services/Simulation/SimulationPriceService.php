@@ -30,6 +30,9 @@ final class SimulationPriceService
             ->quarantinedStockIds([$stockId])[$stockId])) {
             return $this->blocked($stockId, $sessionDate, $method, 'historical_adjustment_unproven');
         }
+        if (in_array($stockId, app(\App\Services\IdentityConflictQuarantineService::class)->blockedStockIds([$stockId]), true)) {
+            return $this->blocked($stockId, $sessionDate, $method, 'identity_conflict_quarantine');
+        }
 
         // Exact economic session only: a later observation must never leak backward.
         $row = StockPrice::query()->where('stock_id', $stockId)

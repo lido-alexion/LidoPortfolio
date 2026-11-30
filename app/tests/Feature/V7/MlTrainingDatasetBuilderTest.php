@@ -20,6 +20,7 @@ class MlTrainingDatasetBuilderTest extends TestCase
     {
         $benchmark = Stock::query()->create(['symbol' => 'NIFTY50', 'exchange' => 'NSE', 'name' => 'NIFTY 50', 'is_benchmark' => true]);
         $stock = Stock::query()->create(['symbol' => 'TCS', 'exchange' => 'NSE', 'name' => 'TCS', 'sector' => 'Current master sector']);
+        $identityConflicted = Stock::query()->create(['symbol' => 'BADISIN', 'exchange' => 'NSE', 'name' => 'Conflicted identity']);
         $inactive = Stock::query()->create(['symbol' => 'OLDCO', 'exchange' => 'NSE', 'name' => 'Old Co', 'is_active' => false]);
         $inactiveTwo = Stock::query()->create(['symbol' => 'OLDCO2', 'exchange' => 'NSE', 'name' => 'Old Co 2', 'is_active' => false]);
 
@@ -58,7 +59,7 @@ class MlTrainingDatasetBuilderTest extends TestCase
             ],
         ], Carbon::parse('2025-06-01'));
 
-        foreach ([$benchmark, $stock, $inactive, $inactiveTwo] as $subject) {
+        foreach ([$benchmark, $stock, $identityConflicted, $inactive, $inactiveTwo] as $subject) {
             for ($day = 0; $day < 220; $day++) {
                 StockPrice::query()->create([
                     'stock_id' => $subject->id,
@@ -69,6 +70,9 @@ class MlTrainingDatasetBuilderTest extends TestCase
                 ]);
             }
         }
+        app(\App\Services\IdentityConflictQuarantineService::class)->record('NSE', '2025-08-01', str_repeat('b', 64), [
+            $identityConflicted->id => ['reason' => 'conflicting_identity_or_rows', 'evidence' => []],
+        ]);
 
         $dataset = app(MlTrainingDatasetBuilder::class)->build('1m', Carbon::parse('2025-08-01'));
         $rows = collect($dataset['rows']);
@@ -78,6 +82,8 @@ class MlTrainingDatasetBuilderTest extends TestCase
         $this->assertTrue($rows->every(fn (array $row): bool => $row['label_end'] <= '2025-08-01'));
         $stockRows = $rows->filter(fn (array $row): bool => $row['stock_id'] === $stock->id);
         $this->assertNotEmpty($stockRows);
+        $this->assertFalse($rows->contains(fn (array $row): bool => $row['stock_id'] === $identityConflicted->id),
+            'ML training excludes an identity-quarantined stock from the full candidate universe.');
         $this->assertTrue($stockRows->every(fn (array $row): bool => $row['features']['sector'] === '__unknown'));
         $this->assertTrue($stockRows->every(fn (array $row): bool => $row['features']['sector_relative_strength_3m'] === null));
         $this->assertTrue($stockRows->filter(fn (array $row): bool => $row['reference_date'] < '2025-06-01')->every(fn (array $row): bool => $row['features']['roe'] === null));

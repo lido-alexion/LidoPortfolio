@@ -349,6 +349,9 @@ class LiveBrokerExecutionService
         if (! $stock) {
             return $this->decisionRow($profile, $user, $recommendation->id, $trigger, ExecutionDecision::OUTCOME_BLOCKED, 'security_missing');
         }
+        if (app(\App\Services\DataQualityGuardService::class)->isBlockedStock($stock)) {
+            return $this->decisionRow($profile, $user, $recommendation->id, $trigger, ExecutionDecision::OUTCOME_BLOCKED, 'data_quality_blocked');
+        }
 
         $sizing = $quantityOverride !== null
             ? ['quantity' => $quantityOverride, 'price' => (float) $recommendation->reference_price, 'source' => 'override']
@@ -454,6 +457,10 @@ class LiveBrokerExecutionService
                 'outcome' => ExecutionDecision::OUTCOME_BLOCKED,
                 'reason' => $reason,
             ];
+        }
+        if (app(\App\Services\DataQualityGuardService::class)->isBlockedStock($stock)) {
+            return $this->decisionRow($freshProfile, $freshUser, $freshRecommendation->id, $trigger,
+                ExecutionDecision::OUTCOME_BLOCKED, 'data_quality_blocked');
         }
         $user = $freshUser;
         $profile = $freshProfile;

@@ -10,6 +10,17 @@ class UdiffBhavcopyParser
 {
     public function parse(string $csv, Carbon $date, string $exchange): array
     {
+        return $this->parseDocument($csv, $date, $exchange, false);
+    }
+
+    /** Parse the same validated file while retaining byte-exact source-row evidence. */
+    public function parseForIdentityEvidence(string $csv, Carbon $date, string $exchange, ?callable $evidenceRowFilter = null): array
+    {
+        return $this->parseDocument($csv, $date, $exchange, true, $evidenceRowFilter);
+    }
+
+    private function parseDocument(string $csv, Carbon $date, string $exchange, bool $withProvenance, ?callable $evidenceRowFilter = null): array
+    {
         if (strlen($csv) > 32 * 1024 * 1024) {
             throw new RuntimeException('Bhavcopy CSV exceeds the daily file limit.');
         }
@@ -34,12 +45,19 @@ class UdiffBhavcopyParser
                 throw new RuntimeException('Bhavcopy CSV schema is not a final UDiFF cash-market file.');
             }
             $rows = [];
+            $sourceEvidenceRows = [];
             $seen = [];
             $total = $invalid = $excluded = 0;
-            while (($values = fgetcsv($stream, null, ',', '"', '')) !== false) {
+            $recordNumber = 1; // The CSV header is record one.
+            while (true) {
+                $recordStart = ftell($stream);
+                $values = fgetcsv($stream, null, ',', '"', '');
+                $recordEnd = ftell($stream);
+                if ($values === false) break;
                 if ($values === [null] || $values === []) {
                     continue;
                 }
+                $recordNumber++;
                 if (++$total > 100000 || count($values) !== count($header)) {
                     throw new RuntimeException('Bhavcopy CSV is truncated or exceeds the daily row limit.');
                 }
@@ -57,21 +75,36 @@ class UdiffBhavcopyParser
                     $invalid++;
                     continue;
                 }
+                if ($withProvenance) {
+                    if (! is_int($recordStart) || ! is_int($recordEnd) || $recordEnd <= $recordStart) {
+                        throw new RuntimeException('Bhavcopy source row byte offsets could not be verified.');
+                    }
+                    $row['_source_record_number'] = $recordNumber;
+                    $row['_source_record_sha256'] = hash('sha256', substr($csv, $recordStart, $recordEnd - $recordStart));
+                    if ($evidenceRowFilter === null || $evidenceRowFilter($row)) {
+                        $sourceEvidenceRows[] = $row;
+                    }
+                }
                 $key = $row['scrip_code'].'|'.$row['series'];
+                $comparable = $row;
+                unset($comparable['_source_record_number'], $comparable['_source_record_sha256']);
                 if (isset($seen[$key])) {
-                    if ($seen[$key] !== $row) {
+                    if ($seen[$key] !== $comparable) {
                         throw new RuntimeException('Bhavcopy contains conflicting rows for one security.');
                     }
                     continue;
                 }
-                $seen[$key] = $row;
+                $seen[$key] = $comparable;
                 $rows[] = $row;
             }
             if ($rows === []) {
                 throw new RuntimeException('Bhavcopy contains no usable equity OHLCV rows.');
             }
 
-            return ['rows' => $rows, 'source_rows' => $total, 'invalid_rows' => $invalid, 'excluded_rows' => $excluded];
+            $result = ['rows' => $rows, 'source_rows' => $total, 'invalid_rows' => $invalid, 'excluded_rows' => $excluded];
+            if ($withProvenance) $result['source_evidence_rows'] = $sourceEvidenceRows;
+
+            return $result;
         } finally {
             fclose($stream);
         }

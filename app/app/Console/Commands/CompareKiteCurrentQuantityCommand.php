@@ -55,7 +55,8 @@ final class CompareKiteCurrentQuantityCommand extends Command
             'broker_identity_ambiguous' => ['broker_validation', 'identity_ambiguous'],
             'broker_row_incomplete' => ['broker_validation', 'row_incomplete'],
             'broker_row_unsupported' => ['broker_validation', 'row_unsupported'],
-            'broker_identity_unmapped' => ['broker_validation', 'identity_unmapped'],
+            'broker_catalog_match_missing' => ['broker_validation', 'catalog_match_missing'],
+            'broker_catalog_match_ambiguous' => ['broker_validation', 'catalog_match_ambiguous'],
             'broker_identity_conflict' => ['broker_validation', 'identity_conflict'],
             'local_state_changed' => ['stability_validation', 'local_state_changed'],
         ];

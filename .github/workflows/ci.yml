@@ -117,6 +117,13 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ github.sha }}
+      - name: Set up PHP for isolated live-auth browser fixture
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: curl, fileinfo, mbstring, opentelemetry, pdo_sqlite, xml, zlib
+          coverage: none
+          tools: composer
       - name: Set up Node.js
         uses: actions/setup-node@v7
         with:
@@ -411,6 +418,14 @@ jobs:
             export CURRENT_PR_STATE="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["state"])' <<<"$response")"
             export CURRENT_PR_DRAFT="$(python3 -c 'import json,sys; print(str(json.load(sys.stdin)["draft"]).lower())' <<<"$response")"
           fi
+          master_response="$(curl --fail --silent --show-error \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $GITHUB_TOKEN" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/$GITHUB_REPOSITORY/branches/master")"
+          export LIVE_MASTER_SHA="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["commit"]["sha"])' <<<"$master_response")"
+          export LIVE_MASTER_REF="$(python3 -c 'import json,sys; print(json.load(sys.stdin)["name"])' <<<"$master_response")"
+          export LIVE_MASTER_REPO="$GITHUB_REPOSITORY"
           CHECKED_OUT_SHA="$(git rev-parse HEAD)" \
           CHECKED_OUT_PARENTS="$(git show -s --format=%P HEAD)" \
             python3 scripts/ci_release_contract.py readiness
