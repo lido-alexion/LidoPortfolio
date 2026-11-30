@@ -12,9 +12,10 @@ These journeys cover the authentication prerequisite for using protected investo
 
 1. Open a protected destination such as `/screeners` while signed out.
 2. StoX displays the Login form and keeps the requested destination for after authentication.
-3. Enter the account email and password. Choose whether to remember the session on this device.
-4. Select **Login**.
-5. If authentication succeeds, StoX opens the protected destination that was requested.
+3. Choose **Investor** or **Administrator** above the form before entering credentials. The normal sign-in context is Investor; administrators can select their separate context explicitly.
+4. Enter the account email and password. Choose whether to remember the session on this device.
+5. Select **Login**.
+6. If authentication succeeds, StoX opens the protected destination that was requested.
 
 **Expected result:** The investor sees the requested page after signing in. Protected content is not shown before authentication.
 
@@ -34,6 +35,10 @@ These journeys cover the authentication prerequisite for using protected investo
 **Expected result:** Rejected credentials do not authenticate the account or expose protected content. The error is announced to assistive technology, and the investor can retry. A successful retry returns to the requested destination when one was saved.
 
 **Recovery:** If the account is pending invitation setup, use the administrator-provided invitation link rather than repeatedly retrying normal sign-in.
+
+If valid credentials belong to the other sign-in context, StoX keeps the account signed out and offers a link to that context. Follow the link and submit the credentials again. Invalid credentials continue to show the generic credential error and do not identify an account's role.
+
+When signed in, open the profile menu and choose **Open Investor account in new tab** or **Open Administrator account in new tab** to enter the other sign-in context separately. Complete sign-in in that tab; the current tab stays in its existing account context. New ordinary tabs use Investor sign-in by default. Logging out from a tab ends the session for that selected context.
 
 
 ## AUTH-03 — End a session and return through sign-in

@@ -20,7 +20,7 @@ it('keeps the current page, reports uncertainty, and permits one deliberate retr
     logoutMock.mockReturnValueOnce(firstLogout).mockRejectedValueOnce(new Error('private server detail'));
     render(<MemoryRouter><ProfileMenu user={{ name: 'Synthetic Investor', email: 'investor@example.test' }} /></MemoryRouter>);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Profile menu for Synthetic Investor' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Profile menu for Synthetic Investor, Investor account' }));
     const logoutButton = screen.getByRole('button', { name: /Logout$/ });
     await act(async () => {
         fireEvent.click(logoutButton);
@@ -33,7 +33,7 @@ it('keeps the current page, reports uncertainty, and permits one deliberate retr
     expect(await screen.findByRole('alert')).toHaveTextContent('Logout could not be confirmed. Your session may still be active. Please retry.');
     expect(screen.queryByText('private server detail')).toBeNull();
     expect(screen.getByRole('button', { name: /Retry logout$/ })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Profile menu for Synthetic Investor' })).toBeVisible();
+    expect(screen.getByRole('button', { name: 'Profile menu for Synthetic Investor, Investor account' })).toBeVisible();
 
     fireEvent.click(screen.getByRole('button', { name: /Retry logout$/ }));
     expect(await screen.findByRole('alert')).toHaveTextContent('Logout could not be confirmed. Your session may still be active. Please retry.');

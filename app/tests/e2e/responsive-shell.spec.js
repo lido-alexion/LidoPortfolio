@@ -105,8 +105,15 @@ test.describe('responsive shell and representative page archetypes', () => {
         await expect(page.getByRole('button', { name: 'Open documentation for this page' })).toBeVisible();
         const profileToggle = page.locator('.lido-profile-toggle');
         await profileToggle.scrollIntoViewIfNeeded();
+        await expect(page.getByRole('button', { name: /Profile menu for Smoke Tester, Investor account/ })).toBeVisible();
+        const profileBounds = await profileToggle.boundingBox();
+        const viewportWidth = page.viewportSize().width;
+        expect(profileBounds.x).toBeGreaterThanOrEqual(0);
+        expect(profileBounds.x + profileBounds.width).toBeLessThanOrEqual(viewportWidth);
         await profileToggle.click();
         await expect(page.getByRole('link', { name: /Smoke Tester/ }).first()).toBeVisible();
+        await expect(page.getByTestId('active-account-context')).toHaveText('Investor account');
+        await expect(page.getByRole('link', { name: 'Open Administrator account in a new tab' })).toBeVisible();
         await assertNoDocumentOverflow(page);
     });
 

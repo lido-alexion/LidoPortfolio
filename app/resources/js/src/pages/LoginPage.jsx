@@ -15,6 +15,7 @@ export default function LoginPage() {
     const { pathname, search } = useLocation();
     const [form, setForm] = useState({ email: '', password: '', remember: true });
     const [message, setMessage] = useState('');
+    const [roleMismatch, setRoleMismatch] = useState(false);
     const [submitting, setSubmitting] = useState(false);
     const [googleEnabled, setGoogleEnabled] = useState(false);
     const [googleMessage, setGoogleMessage] = useState('');
@@ -129,6 +130,7 @@ export default function LoginPage() {
         // background work to supersede the user's submitted login.
         cancelGoogleBootstrap.current?.();
         setMessage('');
+        setRoleMismatch(false);
         setSubmitting(true);
         try {
             const authenticatedUser = await login({
@@ -139,6 +141,9 @@ export default function LoginPage() {
             if (authenticatedUser) navigate(consumeRedirectPath() || '/');
         } catch (error) {
             const data = error?.response?.data;
+            const isRoleMismatch = error?.response?.status === 403
+                && data?.message === 'Use the matching sign-in context for this account.';
+            setRoleMismatch(isRoleMismatch);
             if (data?.invite_setup_required) {
                 setMessage(
                     data?.message
@@ -160,6 +165,18 @@ export default function LoginPage() {
                 <p className="text-muted small text-center mb-4">Indian stock portfolio tracker</p>
                 <h2 className="h6 mb-3 text-center">Login</h2>
                 <p className="small text-muted text-center">{adminContext ? 'Administrator sign-in' : 'Investor sign-in'}</p>
+                <nav className="d-flex gap-2 mb-3" aria-label="Choose sign-in context">
+                    <a
+                        className={`btn btn-sm flex-fill ${adminContext ? 'btn-outline-secondary' : 'btn-info'}`}
+                        href={appUrl('/login?auth_context=investor')}
+                        aria-current={adminContext ? undefined : 'page'}
+                    >Investor</a>
+                    <a
+                        className={`btn btn-sm flex-fill ${adminContext ? 'btn-info' : 'btn-outline-secondary'}`}
+                        href={appUrl('/login?auth_context=admin')}
+                        aria-current={adminContext ? 'page' : undefined}
+                    >Administrator</a>
+                </nav>
                 {sessionExpired && (
                     <div className="alert alert-warning py-2">
                         Your session expired. Please sign in again.
@@ -202,7 +219,16 @@ export default function LoginPage() {
                             Remember me on this device
                         </label>
                     </div>
-                    {message && <div className="alert alert-danger py-2" role="alert">{message}</div>}
+                    {message && <div className="alert alert-danger py-2" role="alert">
+                        {message}
+                        {roleMismatch && (
+                            <div className="mt-2">
+                                <a href={appUrl(`/login?auth_context=${adminContext ? 'investor' : 'admin'}`)}>
+                                    Continue to {adminContext ? 'Investor' : 'Administrator'} sign-in
+                                </a>
+                            </div>
+                        )}
+                    </div>}
                     <button className="btn btn-info w-100" type="submit" disabled={submitting}>
                         {submitting ? 'Please wait…' : 'Login'}
                     </button>
@@ -215,11 +241,6 @@ export default function LoginPage() {
                 <p className="text-muted small mt-3 mb-0 text-center">
                     New accounts are invite-only.
                     <Link to="/request-account" className="ms-1">Request an account</Link>
-                </p>
-                <p className="text-center mt-2 mb-0">
-                    <a className="small" href={`/login?auth_context=${adminContext ? 'investor' : 'admin'}`}>
-                        {adminContext ? 'Investor sign-in' : 'Administrator sign-in'}
-                    </a>
                 </p>
                 <p className="text-center mt-2 mb-0">
                     <a href={appUrl('/docs/index.html')} className="small">
