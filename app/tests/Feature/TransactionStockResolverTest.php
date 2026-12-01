@@ -9,6 +9,7 @@ use App\Services\PortfolioSnapshotRebuildService;
 use App\Jobs\BackfillHistoricalDataJob;
 use App\Services\StockValidationService;
 use App\Services\StockResolverService;
+use App\Services\TransactionWriteService;
 use App\Support\StockValidationResult;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Queue;
@@ -298,6 +299,177 @@ class TransactionStockResolverTest extends TestCase
         $this->assertSame('default', $job->queue);
         $this->assertSame(1, \App\Models\Transaction::query()->where('profile_id', $profile->id)->whereKey($first->json('data.id'))->count());
         $this->assertSame(1, \Illuminate\Support\Facades\DB::table('portfolio_transaction_request_receipts')->where('transaction_id', $first->json('data.id'))->count());
+    }
+
+    public function test_idempotent_sell_replays_once_and_conflicting_reuse_preserves_financial_state(): void
+    {
+        $user = User::query()->create([
+            'name' => 'Synthetic Sell Replay', 'email' => 'sell-replay-'.Str::random(8).'@example.test', 'password' => 'synthetic-test-password',
+        ]);
+        $profile = $this->defaultPortfolioFor($user);
+        $stock = Stock::query()->create([
+            'symbol' => 'SELLREPLAY', 'exchange' => 'NSE', 'name' => 'Synthetic Sell Replay Stock', 'is_active' => true, 'is_benchmark' => false,
+        ]);
+        $this->actingAs($user);
+        $this->postJson('/api/cash/deposit', ['amount' => 10000, 'reason' => 'synthetic sell replay seed'])->assertCreated();
+        $this->mock(StockResolverService::class, function ($mock) use ($stock): void {
+            $mock->shouldReceive('resolve')->twice()->andReturn($stock);
+        });
+        $this->withHeader('Idempotency-Key', 'synthetic-buy-replay-0001')->postJson('/api/transactions', [
+            'stock_id' => $stock->id, 'type' => 'buy', 'quantity' => 3, 'price' => 100, 'fees' => 3,
+            'transaction_date' => now()->toDateString(),
+        ])->assertCreated();
+
+        $sellPayload = [
+            'stock_id' => $stock->id, 'type' => 'sell', 'quantity' => 1, 'price' => 120, 'fees' => 2,
+            'transaction_date' => now()->toDateString(),
+        ];
+        $first = $this->withHeader('Idempotency-Key', 'synthetic-sell-replay-0001')->postJson('/api/transactions', $sellPayload)->assertCreated();
+        $replay = $this->withHeader('Idempotency-Key', 'synthetic-sell-replay-0001')->postJson('/api/transactions', $sellPayload)
+            ->assertOk()->assertJsonPath('data.id', $first->json('data.id'));
+        $firstData = json_decode($first->getContent(), flags: JSON_THROW_ON_ERROR)->data;
+        $replayData = json_decode($replay->getContent(), flags: JSON_THROW_ON_ERROR)->data;
+        $this->assertSame(self::normalizeJsonValue($firstData), self::normalizeJsonValue($replayData));
+
+        $this->withHeader('Idempotency-Key', 'synthetic-sell-replay-0001')->postJson('/api/transactions', [
+            ...$sellPayload, 'price' => 121,
+        ])->assertStatus(409);
+
+        $this->assertSame(2, \App\Models\Transaction::query()->where('profile_id', $profile->id)->count());
+        $this->assertSame(1, \App\Models\Transaction::query()->whereKey($first->json('data.id'))->count());
+        $this->assertEqualsWithDelta(2.0, (float) \App\Models\Holding::query()
+            ->where('profile_id', $profile->id)->where('stock_id', $stock->id)->value('quantity'), 0.0001);
+        $buyTransaction = \App\Models\Transaction::query()->where('profile_id', $profile->id)->where('type', 'buy')->firstOrFail();
+        $sellTransaction = \App\Models\Transaction::query()->whereKey($first->json('data.id'))->firstOrFail();
+        $expectedSellProceeds = (float) $sellTransaction->quantity * (float) $sellTransaction->price - (float) $sellTransaction->fees;
+        $expectedCashBalance = 10000
+            - ((float) $buyTransaction->quantity * (float) $buyTransaction->price + (float) $buyTransaction->fees)
+            + $expectedSellProceeds;
+        $sellCash = \Illuminate\Support\Facades\DB::table('portfolio_cash_ledger_entries')
+            ->where('transaction_id', $first->json('data.id'))->where('entry_type', 'sell')->get();
+        $this->assertCount(1, $sellCash);
+        $this->assertEqualsWithDelta($expectedSellProceeds, (float) $sellCash->first()->amount, 0.0001);
+        $this->assertEqualsWithDelta($expectedCashBalance, app(CashManagementService::class)->balance($profile), 0.0001);
+    }
+
+    public function test_same_key_retry_recovers_when_post_commit_response_path_fails(): void
+    {
+        $user = User::query()->create([
+            'name' => 'Synthetic Lost Response', 'email' => 'lost-response-'.Str::random(8).'@example.test', 'password' => 'synthetic-test-password',
+        ]);
+        $profile = $this->defaultPortfolioFor($user);
+        $stock = Stock::query()->create([
+            'symbol' => 'LOSTRESPONSE', 'exchange' => 'NSE', 'name' => 'Synthetic Lost Response Stock', 'is_active' => true, 'is_benchmark' => false,
+        ]);
+        $this->actingAs($user);
+        $this->postJson('/api/cash/deposit', ['amount' => 10000, 'reason' => 'synthetic lost response seed'])->assertCreated();
+        config([
+            'queue.default' => 'database',
+            'queue.connections.database.connection' => \Illuminate\Support\Facades\DB::connection()->getName(),
+            'queue.connections.database.table' => 'portfolio_jobs',
+        ]);
+        $this->mock(StockResolverService::class, function ($mock) use ($stock): void {
+            $mock->shouldReceive('resolve')->once()->andReturn($stock);
+        });
+        $writerConstructor = (new \ReflectionClass(TransactionWriteService::class))->getConstructor();
+        $writerDependencies = array_map(
+            fn (\ReflectionParameter $parameter) => app((string) $parameter->getType()),
+            $writerConstructor?->getParameters() ?? [],
+        );
+        $writer = \Mockery::mock(TransactionWriteService::class, $writerDependencies)->makePartial();
+        $writer->shouldReceive('notifyCommittedTransaction')->once()
+            ->andThrow(new \RuntimeException('synthetic response path lost after financial commit'));
+        $this->app->instance(TransactionWriteService::class, $writer);
+        $payload = [
+            'stock_id' => $stock->id, 'type' => 'buy', 'quantity' => 2, 'price' => 100, 'fees' => 1,
+            'transaction_date' => now()->toDateString(),
+        ];
+        $key = 'synthetic-lost-response-0001';
+
+        $this->withoutExceptionHandling();
+        try {
+            $this->withHeader('Idempotency-Key', $key)->postJson('/api/transactions', $payload);
+            $this->fail('The synthetic post-commit fault should prevent a usable first response.');
+        } catch (\RuntimeException $error) {
+            $this->assertSame('synthetic response path lost after financial commit', $error->getMessage());
+        } finally {
+            $this->withExceptionHandling();
+        }
+
+        $this->assertSame(1, \App\Models\Transaction::query()->where('profile_id', $profile->id)->count());
+        $transactionId = (int) \App\Models\Transaction::query()->where('profile_id', $profile->id)->value('id');
+        $this->assertDatabaseHas('portfolio_transaction_request_receipts', [
+            'profile_id' => $profile->id, 'actor_user_id' => $user->id,
+            'idempotency_key_hash' => hash('sha256', $key), 'transaction_id' => $transactionId,
+        ]);
+        $this->assertSame(1, \Illuminate\Support\Facades\DB::table('portfolio_jobs')->where('queue', 'default')->count());
+
+        $retry = $this->withHeader('Idempotency-Key', $key)->postJson('/api/transactions', $payload)
+            ->assertOk()->assertJsonPath('data.id', $transactionId);
+        $this->assertSame(1, \App\Models\Transaction::query()->where('profile_id', $profile->id)->count());
+        $this->assertSame(1, \Illuminate\Support\Facades\DB::table('portfolio_transaction_request_receipts')
+            ->where('profile_id', $profile->id)->where('actor_user_id', $user->id)->count());
+        $this->assertSame(1, \Illuminate\Support\Facades\DB::table('portfolio_jobs')->where('queue', 'default')->count());
+        $this->assertSame($transactionId, $retry->json('data.id'));
+        $this->assertEqualsWithDelta(2.0, (float) \App\Models\Holding::query()
+            ->where('profile_id', $profile->id)->where('stock_id', $stock->id)->value('quantity'), 0.0001);
+    }
+
+    public function test_queue_failure_restores_existing_holdings_as_well_as_ledger_cash_and_receipt(): void
+    {
+        $user = User::query()->create([
+            'name' => 'Holdings Rollback', 'email' => 'holdings-rollback-'.Str::random(8).'@example.test', 'password' => 'synthetic-test-password',
+        ]);
+        $profile = $this->defaultPortfolioFor($user);
+        $stock = Stock::query()->create([
+            'symbol' => 'HOLDROLLBACK', 'exchange' => 'NSE', 'name' => 'Holdings Rollback Stock', 'is_active' => true, 'is_benchmark' => false,
+        ]);
+        $this->actingAs($user);
+        $this->postJson('/api/cash/deposit', ['amount' => 10000, 'reason' => 'synthetic holdings rollback seed'])->assertCreated();
+        $this->withHeader('Idempotency-Key', 'holdings-before-failure-0001')->postJson('/api/transactions', [
+            'stock_id' => $stock->id, 'type' => 'buy', 'quantity' => 2, 'price' => 100, 'fees' => 0,
+            'transaction_date' => now()->toDateString(),
+        ])->assertCreated();
+        $holdingBefore = \App\Models\Holding::query()->where('profile_id', $profile->id)->where('stock_id', $stock->id)->firstOrFail();
+        $cashBefore = app(CashManagementService::class)->balance($profile);
+        $cashEntryCount = \Illuminate\Support\Facades\DB::table('portfolio_cash_ledger_entries')->where('profile_id', $profile->id)->count();
+        $receiptCount = \Illuminate\Support\Facades\DB::table('portfolio_transaction_request_receipts')->where('profile_id', $profile->id)->count();
+        $queueCount = \Illuminate\Support\Facades\DB::table('portfolio_jobs')->where('queue', 'default')->count();
+        config(['queue.connections.database.table' => 'isolated_missing_holdings_jobs']);
+        app()->forgetInstance('queue');
+        \Illuminate\Support\Facades\Queue::clearResolvedInstance('queue');
+        $retryPayload = [
+            'stock_id' => $stock->id, 'type' => 'buy', 'quantity' => 3, 'price' => 110, 'fees' => 1,
+            'transaction_date' => now()->toDateString(),
+        ];
+
+        try {
+            $this->withHeader('Idempotency-Key', 'holdings-failure-request-0001')->postJson('/api/transactions', $retryPayload)->assertServerError();
+        } finally {
+            config(['queue.connections.database.table' => 'portfolio_jobs']);
+            app()->forgetInstance('queue');
+            \Illuminate\Support\Facades\Queue::clearResolvedInstance('queue');
+        }
+
+        $holdingAfter = \App\Models\Holding::query()->where('profile_id', $profile->id)->where('stock_id', $stock->id)->firstOrFail();
+        $this->assertSame($holdingBefore->quantity, $holdingAfter->quantity);
+        $this->assertSame($holdingBefore->avg_buy_price, $holdingAfter->avg_buy_price);
+        $this->assertSame(1, \App\Models\Transaction::query()->where('profile_id', $profile->id)->count());
+        $this->assertSame($receiptCount, \Illuminate\Support\Facades\DB::table('portfolio_transaction_request_receipts')->where('profile_id', $profile->id)->count());
+        $this->assertSame($cashEntryCount, \Illuminate\Support\Facades\DB::table('portfolio_cash_ledger_entries')->where('profile_id', $profile->id)->count());
+        $this->assertSame($queueCount, \Illuminate\Support\Facades\DB::table('portfolio_jobs')->where('queue', 'default')->count());
+        $this->assertEqualsWithDelta($cashBefore, app(CashManagementService::class)->balance($profile), 0.0001);
+
+        $recovered = $this->withHeader('Idempotency-Key', 'holdings-failure-request-0001')->postJson('/api/transactions', $retryPayload)->assertCreated();
+        $this->assertSame(2, \App\Models\Transaction::query()->where('profile_id', $profile->id)->count());
+        $this->assertSame($receiptCount + 1, \Illuminate\Support\Facades\DB::table('portfolio_transaction_request_receipts')->where('profile_id', $profile->id)->count());
+        $this->assertSame($queueCount + 1, \Illuminate\Support\Facades\DB::table('portfolio_jobs')->where('queue', 'default')->count());
+        $this->assertDatabaseHas('portfolio_transaction_request_receipts', [
+            'profile_id' => $profile->id, 'transaction_id' => $recovered->json('data.id'),
+            'idempotency_key_hash' => hash('sha256', 'holdings-failure-request-0001'),
+        ]);
+        $this->assertEqualsWithDelta(5.0, (float) \App\Models\Holding::query()
+            ->where('profile_id', $profile->id)->where('stock_id', $stock->id)->value('quantity'), 0.0001);
     }
 
     /** Sort object properties recursively while tagging object/array shape and preserving scalar types. */
