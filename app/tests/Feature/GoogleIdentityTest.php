@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\User;
+use App\Providers\AppServiceProvider;
 use App\Services\GoogleOidcVerifier;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -16,6 +17,18 @@ class GoogleIdentityTest extends TestCase
     use RefreshDatabase;
 
     private string $csrfToken;
+
+    public function test_synthetic_google_verifier_cannot_register_outside_testing_environment(): void
+    {
+        $originalEnvironment = config('app.env');
+        config(['app.env' => 'production']);
+        $isolatedContainer = new \Illuminate\Container\Container();
+        (new AppServiceProvider($isolatedContainer))->register();
+
+        $this->assertFalse($isolatedContainer->bound(GoogleOidcVerifier::class));
+
+        config(['app.env' => $originalEnvironment]);
+    }
 
     public function test_all_google_mutations_are_in_stateful_csrf_scope_and_challenge_is_post(): void
     {
@@ -70,6 +83,40 @@ class GoogleIdentityTest extends TestCase
         $this->getJson('/api/auth/google/config')->assertOk()->assertExactJson(['enabled' => false, 'client_id' => null]);
         $this->postJson('/api/auth/google/challenge')->assertOk()->assertExactJson(['enabled' => false]);
         $this->postJson('/api/auth/google/login', ['credential' => 'fake', 'challenge_id' => str_repeat('x', 40)])->assertUnprocessable();
+    }
+
+    public function test_google_config_is_available_to_guests_investors_and_admins_without_portfolio_resolution(): void
+    {
+        $this->getJson('/api/auth/google/config')->assertOk()
+            ->assertExactJson(['enabled' => true, 'client_id' => 'fixture-client.apps.googleusercontent.com']);
+
+        $investor = User::factory()->create(['is_admin' => false]);
+        $this->actingAs($investor)->withHeader('X-Stox-Auth-Context', 'investor')
+            ->getJson('/api/auth/google/config')->assertOk()->assertJsonPath('enabled', true);
+
+        $admin = User::factory()->create(['is_admin' => true]);
+        $this->actingAs($admin)->withHeader('X-Stox-Auth-Context', 'admin')
+            ->getJson('/api/auth/google/config')->assertOk()
+            ->assertExactJson(['enabled' => true, 'client_id' => 'fixture-client.apps.googleusercontent.com']);
+
+        // The same globally appended middleware must continue to bar admins
+        // from investor portfolio APIs.
+        $this->getJson('/api/portfolios')->assertForbidden()
+            ->assertJsonPath('message', 'Investor application access is not available to Admin accounts.');
+    }
+
+    public function test_admin_google_account_endpoints_reach_auth_and_csrf_guards_without_investor_portfolio_access(): void
+    {
+        $admin = User::factory()->create(['is_admin' => true]);
+        $this->actingAs($admin)->withHeader('X-Stox-Auth-Context', 'admin');
+
+        $this->postJson('/api/auth/google/challenge')->assertOk()->assertJsonPath('enabled', true);
+        $this->getJson('/api/auth/google/identity')->assertOk()->assertJsonPath('linked', false);
+        // Invalid/missing request data reaches controller validation (422),
+        // proving the admin request was not rejected by portfolio middleware.
+        $this->postJson('/api/auth/google/link')->assertUnprocessable();
+        $this->deleteJson('/api/auth/google/link')->assertUnprocessable();
+        $this->postJson('/api/auth/google/login')->assertUnprocessable();
     }
 
     public function test_google_sign_in_matches_existing_account_only_after_password_proof_then_uses_subject(): void
@@ -232,6 +279,11 @@ class GoogleIdentityTest extends TestCase
         $this->assertSame(1, DB::table('google_oidc_challenges')->count(), 'Wrong-purpose use must not consume the challenge.');
         $this->assertDatabaseMissing('google_identities', ['user_id' => $user->id]);
 
+        // Exercise the same forced CSRF bootstrap the browser used between
+        // challenge and completion. The authenticated challenge remains bound
+        // to the session that must complete it.
+        $this->get('/sanctum/csrf-cookie')->assertNoContent();
+        $this->getJson('/api/auth/csrf-token')->assertOk();
         $this->postJson('/api/auth/google/link', [
             'credential' => 'token', 'challenge_id' => $challenge, 'password' => 'secret',
         ])->assertOk()->assertJsonPath('linked', true);
@@ -287,6 +339,38 @@ class GoogleIdentityTest extends TestCase
         $response = $this->postJson('/api/auth/google/link', ['credential' => 'token', 'challenge_id' => $challenge, 'password' => 'secret']);
         $this->assertSame(200, $response->status(), $response->getContent());
         $this->assertSame(0, DB::table('portfolio_profiles')->count());
+    }
+
+    public function test_google_identity_is_isolated_between_admin_and_investor_contexts_and_admin_stays_out_of_investor_apis(): void
+    {
+        $admin = User::factory()->create(['email' => 'context-admin@example.test', 'is_admin' => true, 'password' => Hash::make('secret')]);
+        $investor = User::factory()->create(['email' => 'context-investor@example.test', 'is_admin' => false, 'password' => Hash::make('secret')]);
+        DB::table('google_identities')->insert([
+            'user_id' => $admin->id, 'issuer' => 'https://accounts.google.com', 'subject' => 'admin-context-subject',
+            'email_at_link' => $admin->email, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        $this->loginAsBrowser($admin);
+        $adminIdentity = $this->getJson('/api/auth/google/identity');
+        $this->assertSame(200, $adminIdentity->status(), $adminIdentity->getContent());
+        $adminIdentity->assertJsonPath('linked', true)->assertJsonPath('email', $admin->email);
+        $adminPortfolio = $this->getJson('/api/portfolios');
+        $this->assertSame(403, $adminPortfolio->status(), $adminPortfolio->getContent());
+    }
+
+    public function test_investor_identity_status_does_not_return_an_admins_linked_google_identity(): void
+    {
+        $admin = User::factory()->create(['email' => 'context-admin@example.test', 'is_admin' => true]);
+        $investor = User::factory()->create(['email' => 'context-investor@example.test', 'is_admin' => false, 'password' => Hash::make('secret')]);
+        DB::table('google_identities')->insert([
+            'user_id' => $admin->id, 'issuer' => 'https://accounts.google.com', 'subject' => 'admin-context-subject',
+            'email_at_link' => $admin->email, 'created_at' => now(), 'updated_at' => now(),
+        ]);
+
+        $this->loginAsBrowser($investor);
+        $this->getJson('/api/auth/google/identity')->assertOk()
+            ->assertJsonPath('linked', false)->assertJsonPath('email', null);
+        $this->getJson('/api/portfolios')->assertOk();
     }
 
     public function test_google_cannot_sign_into_the_wrong_role_context_or_create_an_account(): void

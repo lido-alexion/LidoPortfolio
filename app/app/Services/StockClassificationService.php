@@ -148,7 +148,10 @@ class StockClassificationService
         }
 
         $observation ??= StockClassificationObservation::query()
-            ->where('stock_id', $stock->id)->latest('observed_at')->first();
+            ->where('stock_id', $stock->id)
+            ->where('provider', self::PROVIDER)
+            ->where('taxonomy_version', self::TAXONOMY)
+            ->latest('observed_at')->first();
         return [
             'source_type' => $observation ? 'automatic_observation' : 'unknown',
             'source' => $observation?->provider,
