@@ -6456,3 +6456,18 @@ td:has(.lido-invested-cell):focus-within .lido-invested-tx-link {
     background-color: var(--lido-a11y-brand-bg);
     border-color: var(--lido-a11y-brand-bg);
 }
+
+.google-identity-settings .card-body {
+    width: min(100%, 32rem);
+}
+
+.google-identity-provider {
+    max-width: 100%;
+    overflow: hidden;
+}
+
+.google-identity-settings .btn {
+    justify-self: start;
+    max-width: 100%;
+    white-space: normal;
+}

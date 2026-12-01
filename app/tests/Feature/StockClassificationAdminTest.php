@@ -52,6 +52,41 @@ class StockClassificationAdminTest extends TestCase
         $this->assertSame($observedAt->copy()->addDay()->utc()->toIso8601String(), $stored->observed_at->utc()->toIso8601String());
     }
 
+    public function test_current_classification_uses_only_its_provider_and_taxonomy(): void
+    {
+        $stock = $this->stock('OTHERPROVIDER');
+        $service = app(StockClassificationService::class);
+        $service->recordObservation($stock, $this->payload('Technology', 'Software'));
+
+        foreach ([
+            ['provider' => 'unreviewed_provider', 'taxonomy' => StockClassificationService::TAXONOMY],
+            ['provider' => StockClassificationService::PROVIDER, 'taxonomy' => 'unreviewed-taxonomy-v9'],
+        ] as $index => $identity) {
+            StockClassificationObservation::query()->create([
+                'stock_id' => $stock->id,
+                'provider' => $identity['provider'],
+                'taxonomy_version' => $identity['taxonomy'],
+                'provider_sector' => 'Unknown Sector',
+                'provider_industry' => 'Unknown Industry',
+                'sector' => 'Unknown Sector',
+                'industry' => 'Unknown Industry',
+                'source_url' => 'fixture://unreviewed/'.$index,
+                'raw_evidence_sha256' => hash('sha256', 'unreviewed fixture '.$index),
+                'raw_evidence' => ['fixture' => true],
+                'first_observed_at' => now()->addMinutes($index + 1),
+                'observed_at' => now()->addMinutes($index + 1),
+            ]);
+        }
+
+        $classification = $service->classificationFor($stock);
+
+        $this->assertSame('automatic_observation', $classification['source_type']);
+        $this->assertSame(StockClassificationService::PROVIDER, $classification['source']);
+        $this->assertSame(StockClassificationService::TAXONOMY, $classification['taxonomy_version']);
+        $this->assertSame('Information Technology', $classification['sector']);
+        $this->assertSame('IT Services', $classification['industry']);
+    }
+
     public function test_admin_override_validates_relationship_takes_precedence_and_can_be_removed(): void
     {
         $admin = User::factory()->admin()->create();
