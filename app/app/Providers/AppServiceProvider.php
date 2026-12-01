@@ -49,7 +49,7 @@ class AppServiceProvider extends ServiceProvider
      */
     public function register(): void
     {
-        if (config('app.env') === 'testing' && env('STOX_AUTH_E2E_GOOGLE_FIXTURE') === 'true') {
+        if (config('app.env') === 'testing' && env('STOX_AUTH_E2E_GOOGLE_FIXTURE') === true) {
             $this->app->bind(\App\Services\GoogleOidcVerifier::class, function () {
                 return new class extends \App\Services\GoogleOidcVerifier {
                     public function verify(string $token, string $expectedNonce): array

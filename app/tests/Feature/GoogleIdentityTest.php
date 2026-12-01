@@ -3,6 +3,7 @@
 namespace Tests\Feature;
 
 use App\Models\User;
+use App\Providers\AppServiceProvider;
 use App\Services\GoogleOidcVerifier;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\DB;
@@ -16,6 +17,18 @@ class GoogleIdentityTest extends TestCase
     use RefreshDatabase;
 
     private string $csrfToken;
+
+    public function test_synthetic_google_verifier_cannot_register_outside_testing_environment(): void
+    {
+        $originalEnvironment = config('app.env');
+        config(['app.env' => 'production']);
+        $isolatedContainer = new \Illuminate\Container\Container();
+        (new AppServiceProvider($isolatedContainer))->register();
+
+        $this->assertFalse($isolatedContainer->bound(GoogleOidcVerifier::class));
+
+        config(['app.env' => $originalEnvironment]);
+    }
 
     public function test_all_google_mutations_are_in_stateful_csrf_scope_and_challenge_is_post(): void
     {
@@ -266,6 +279,11 @@ class GoogleIdentityTest extends TestCase
         $this->assertSame(1, DB::table('google_oidc_challenges')->count(), 'Wrong-purpose use must not consume the challenge.');
         $this->assertDatabaseMissing('google_identities', ['user_id' => $user->id]);
 
+        // Exercise the same forced CSRF bootstrap the browser used between
+        // challenge and completion. The authenticated challenge remains bound
+        // to the session that must complete it.
+        $this->get('/sanctum/csrf-cookie')->assertNoContent();
+        $this->getJson('/api/auth/csrf-token')->assertOk();
         $this->postJson('/api/auth/google/link', [
             'credential' => 'token', 'challenge_id' => $challenge, 'password' => 'secret',
         ])->assertOk()->assertJsonPath('linked', true);

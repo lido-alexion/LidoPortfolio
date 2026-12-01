@@ -1,7 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import api from '../api';
 import { ensureCsrfCookie } from '../auth/csrf';
-import { getAuthTransitionId, noteAuthTransition } from '../auth/transition';
 
 export default function GoogleIdentitySettings() {
     const button = useRef(null);
@@ -33,8 +32,7 @@ export default function GoogleIdentitySettings() {
         setBusy(true); setMessage('');
         setPasswordError('');
         try {
-            const { data } = await api.post('/auth/google/challenge', { transition_id: getAuthTransitionId() });
-            noteAuthTransition(data);
+            const { data } = await api.post('/auth/google/challenge');
             if (!current()) return;
             if (!data.enabled) throw new Error('Google sign-in is not available.');
             if (!window.google?.accounts?.id) {

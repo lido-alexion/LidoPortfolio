@@ -2,6 +2,7 @@ import React from 'react';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import api from '../../../resources/js/src/api';
+import { ensureCsrfCookie } from '../../../resources/js/src/auth/csrf';
 import GoogleIdentitySettings from '../../../resources/js/src/components/GoogleIdentitySettings';
 
 vi.mock('../../../resources/js/src/api', () => ({ default: { get: vi.fn(), post: vi.fn(), delete: vi.fn() } }));
@@ -65,8 +66,9 @@ it('completes Google linking only after password reauthentication', async () => 
     await screen.findByText('Continue with Google');
     await staleProviderCallback({ credential: 'credential-from-cancelled-attempt' });
     expect(api.post).not.toHaveBeenCalledWith('/auth/google/link', expect.anything());
-    expect(api.post).toHaveBeenCalledWith('/auth/google/challenge', expect.any(Object));
+    expect(api.post).toHaveBeenCalledWith('/auth/google/challenge');
     await callback({ credential: 'synthetic-google-credential' });
+    expect(ensureCsrfCookie).toHaveBeenCalledWith({ force: true });
     await waitFor(() => expect(api.post).toHaveBeenCalledWith('/auth/google/link', expect.objectContaining({
         credential: 'synthetic-google-credential', password: 'synthetic-password', challenge_id: 'challenge',
     })));
