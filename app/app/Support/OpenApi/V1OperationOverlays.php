@@ -51,6 +51,24 @@ final class V1OperationOverlays
         ];
 
         return V1AcceptanceOverlays::all() + V1BootstrapOperationsOverlays::all() + V1BootstrapCoverageOverlays::all() + V1BootstrapScheduleOverlays::all() + V1BootstrapOperationalOutcomeOverlays::all() + V1BootstrapIntegrationOverlays::all() + [
+            'GET /api/v1/admin/fundamentals' => [
+                'summary' => 'Read fundamentals admin status',
+                'description' => 'Returns fundamentals pipeline status, Yahoo no-data skip state and the configured logical-run skip threshold. Requires admin access.',
+                'successDescription' => 'Envelope containing the admin status payload, including yahoo_no_data_skip_threshold (integer 1–1000; default 20).',
+                'responses' => [
+                    '200' => [
+                        'description' => 'Admin status envelope. The data object includes yahoo_no_data_skip_threshold as an integer from 1 through 1000.',
+                        'content' => ['application/json' => ['schema' => [
+                            'allOf' => [
+                                ['$ref' => '#/components/schemas/EnvelopeSuccess'],
+                                ['type' => 'object', 'properties' => ['data' => ['type' => 'object', 'properties' => [
+                                    'yahoo_no_data_skip_threshold' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 1000, 'default' => 20],
+                                ], 'additionalProperties' => true]]],
+                            ],
+                        ]]],
+                    ],
+                ],
+            ],
             'DELETE /api/v1/admin/fundamentals/yahoo-no-data-skips/{stock}' => [
                 'summary' => 'Remove Yahoo no-data skip and reset counter',
                 'description' => 'Removes the Yahoo skip state and resets consecutive no-data observations to zero. Records the admin actor. Requires admin access.',

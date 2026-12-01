@@ -167,8 +167,8 @@
                 "tags": [
                     "admin"
                 ],
-                "summary": "GET adminStatus",
-                "description": "Live route: `GET /api/v1/admin/fundamentals`. Action: `App\\Http\\Controllers\\Api\\V1\\FundamentalDataController@adminStatus`. Requires admin (`is_admin`).",
+                "summary": "Read fundamentals admin status",
+                "description": "Returns fundamentals pipeline status, Yahoo no-data skip state and the configured logical-run skip threshold. Requires admin access.",
                 "operationId": "get_admin_fundamentals",
                 "parameters": [
                     {
@@ -180,11 +180,32 @@
                 ],
                 "responses": {
                     "200": {
-                        "description": "Envelope `{success: true, data, meta}`.",
+                        "description": "Admin status envelope. The data object includes yahoo_no_data_skip_threshold as an integer from 1 through 1000.",
                         "content": {
                             "application/json": {
                                 "schema": {
-                                    "$ref": "#/components/schemas/EnvelopeSuccess"
+                                    "allOf": [
+                                        {
+                                            "$ref": "#/components/schemas/EnvelopeSuccess"
+                                        },
+                                        {
+                                            "type": "object",
+                                            "properties": {
+                                                "data": {
+                                                    "type": "object",
+                                                    "properties": {
+                                                        "yahoo_no_data_skip_threshold": {
+                                                            "type": "integer",
+                                                            "minimum": 1,
+                                                            "maximum": 1000,
+                                                            "default": 20
+                                                        }
+                                                    },
+                                                    "additionalProperties": true
+                                                }
+                                            }
+                                        }
+                                    ]
                                 }
                             }
                         }
