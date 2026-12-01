@@ -367,6 +367,150 @@ class FundamentalDataService
     public function ttmFlowSum(Stock $stock, string $factKey, Carbon $asOf): ?float
     {
         $periodFacts = $this->distinctPeriodFacts($stock, $factKey, self::CADENCE_QUARTERLY, $asOf);
+
+        return $this->sumTtmPeriodFacts($periodFacts);
+    }
+
+    /**
+     * Resolve TTM EPS for many historical dates from one revision-chain read.
+     *
+     * @param  list<Carbon>  $dates
+     * @return array<string, float|null> keyed by YYYY-MM-DD
+     */
+    public function ttmEpsSumsAtDates(Stock $stock, array $dates): array
+    {
+        if ($dates === []) {
+            return [];
+        }
+
+        $dateStrings = array_values(array_unique(array_map(fn (Carbon $date) => $date->toDateString(), $dates)));
+        $latestDate = max($dateStrings);
+        $rows = FundamentalFact::query()
+            ->where('stock_id', $stock->id)
+            ->where('fact_key', 'eps')
+            ->where('cadence', self::CADENCE_QUARTERLY)
+            ->whereDate('availability_date', '<=', $latestDate)
+            ->orderByDesc('period_end')
+            ->orderByDesc('revision_number')
+            ->get();
+
+        if ($this->hasAmbiguousRevisionPrecedence($rows)) {
+            $sums = [];
+            foreach ($dateStrings as $date) {
+                $sums[$date] = $this->ttmFlowSum($stock, 'eps', Carbon::parse($date));
+            }
+
+            return $sums;
+        }
+
+        $sums = [];
+        foreach ($dateStrings as $date) {
+            $periods = [];
+            foreach ($rows as $fact) {
+                if ($fact->availability_date === null || $fact->availability_date->toDateString() > $date || ! $this->isPitEligible($fact)) {
+                    continue;
+                }
+                $period = $fact->period_end?->toDateString();
+                if ($period !== null && ! array_key_exists($period, $periods)) {
+                    $periods[$period] = $fact;
+                }
+            }
+            $sums[$date] = $this->sumTtmPeriodFacts(array_values($periods));
+        }
+
+        return $sums;
+    }
+
+    /**
+     * Resolve historical P/B and P/S values from one PIT revision-chain read.
+     * Prices are keyed by YYYY-MM-DD; returned values use metric() rounding.
+     *
+     * @param  array<string,float>  $pricesByDate
+     * @return array<string,array{pb:float|null,ps:float|null}>
+     */
+    public function pbAndPsAtDates(Stock $stock, array $pricesByDate): array
+    {
+        if ($pricesByDate === []) {
+            return [];
+        }
+
+        $dates = array_keys($pricesByDate);
+        $latestDate = max($dates);
+        $rows = FundamentalFact::query()
+            ->where('stock_id', $stock->id)
+            ->where('cadence', self::CADENCE_QUARTERLY)
+            ->whereIn('fact_key', ['equity', 'shares_outstanding', 'revenue'])
+            ->whereDate('availability_date', '<=', $latestDate)
+            ->orderByDesc('period_end')
+            ->orderByDesc('availability_date')
+            ->orderByDesc('revision_number')
+            ->get();
+
+        // Revision numbers are scoped to statement identity. If two identities
+        // share a period/revision, SQL does not define which legacy row wins.
+        // Keep that legacy query as the authority for these ambiguous histories.
+        if ($this->hasAmbiguousRevisionPrecedence($rows)) {
+            $values = [];
+            foreach ($pricesByDate as $date => $price) {
+                $pit = Carbon::parse($date);
+                $values[$date] = [
+                    'pb' => $this->metric($stock, 'pb', 'ttm', $pit, $price)['value'],
+                    'ps' => $this->metric($stock, 'ps', 'ttm', $pit, $price)['value'],
+                ];
+            }
+
+            return $values;
+        }
+
+        $values = [];
+        foreach ($pricesByDate as $date => $price) {
+            $facts = [];
+            $revenueRows = [];
+            foreach ($rows as $fact) {
+                if ($fact->availability_date === null || $fact->availability_date->toDateString() > $date || ! $this->isPitEligible($fact)) {
+                    continue;
+                }
+                if (! array_key_exists($fact->fact_key, $facts)) {
+                    $facts[$fact->fact_key] = $fact;
+                }
+                if ($fact->fact_key === 'revenue') {
+                    $revenueRows[] = $fact;
+                }
+            }
+
+            // distinctPeriodFacts orders only by period and revision number.
+            usort($revenueRows, static function (FundamentalFact $left, FundamentalFact $right): int {
+                $periodOrder = ($right->period_end?->getTimestamp() ?? 0) <=> ($left->period_end?->getTimestamp() ?? 0);
+
+                return $periodOrder !== 0 ? $periodOrder : $right->revision_number <=> $left->revision_number;
+            });
+            $revenuePeriods = [];
+            foreach ($revenueRows as $revenueFact) {
+                $period = $revenueFact->period_end?->toDateString();
+                if ($period !== null && ! array_key_exists($period, $revenuePeriods)) {
+                    $revenuePeriods[$period] = $revenueFact;
+                }
+            }
+
+            $equity = $this->factValue($facts, 'equity');
+            $shares = $this->factValue($facts, 'shares_outstanding');
+            $book = $this->ratio($equity, $shares);
+            $pb = $book !== null && $book > 0 ? $price / $book : null;
+            $revenue = $this->sumTtmPeriodFacts(array_values($revenuePeriods));
+            $marketCap = $shares !== null && $shares > 0 ? $price * $shares : null;
+            $ps = $this->priceSalesRatio($marketCap, $revenue);
+            $values[$date] = [
+                'pb' => $pb !== null ? round($pb, 6) : null,
+                'ps' => $ps !== null ? round($ps, 6) : null,
+            ];
+        }
+
+        return $values;
+    }
+
+    /** @param list<FundamentalFact> $periodFacts */
+    private function sumTtmPeriodFacts(array $periodFacts): ?float
+    {
         if ($periodFacts === []) {
             return null;
         }
@@ -609,6 +753,26 @@ class FundamentalDataService
     private function isPitEligible(FundamentalFact $fact): bool
     {
         return ($fact->source_meta['availability_quality'] ?? null) !== 'non_pit';
+    }
+
+    /** @param iterable<FundamentalFact> $rows */
+    private function hasAmbiguousRevisionPrecedence(iterable $rows): bool
+    {
+        $identities = [];
+        foreach ($rows as $row) {
+            $period = $row->period_end?->toDateString();
+            if ($period === null) {
+                continue;
+            }
+            $revisionKey = implode('|', [$row->fact_key, $period, $row->revision_number]);
+            $identity = implode('|', [$row->statement_type, $row->statement_basis]);
+            $identities[$revisionKey][$identity] = true;
+            if (count($identities[$revisionKey]) > 1) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function percent(?float $ratio): ?float
