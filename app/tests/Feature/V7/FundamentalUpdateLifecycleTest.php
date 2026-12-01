@@ -791,6 +791,7 @@ class FundamentalUpdateLifecycleTest extends TestCase
 
         $time = Carbon::parse('2026-01-01 00:00:00');
         for ($attempt = 1; $attempt <= 2; $attempt++) {
+            config(['fundamentals.yahoo_no_data_skip_threshold' => '2']);
             Carbon::setTestNow($time);
             $time = $time->copy()->addDays(31);
             $run = FundamentalUpdateRun::query()->create(['trigger' => 'scheduled', 'scope' => 'incremental', 'status' => 'queued']);
@@ -798,12 +799,16 @@ class FundamentalUpdateLifecycleTest extends TestCase
                 FundamentalUpdateJob::query()->create(['run_id' => $run->id, 'stock_id' => $stock->id, 'cadence' => $cadence, 'status' => 'queued']);
             }
             $ingest = Mockery::mock(FundamentalHistoricalIngestService::class);
-            $ingest->shouldReceive('fetch')->twice()->andThrow(new YahooNoDataOutcome('valid empty statements'));
+            $ingest->shouldReceive('fetch')->twice()->andReturnUsing(function () {
+                config(['fundamentals.yahoo_no_data_skip_threshold' => 'invalid-mid-run']);
+                throw new YahooNoDataOutcome('valid empty statements');
+            });
             $this->app->instance(FundamentalHistoricalIngestService::class, $ingest);
             app(FundamentalUpdateService::class)->process($run, 2);
             $this->assertSame($attempt, (int) DB::table('stox_yahoo_fundamental_symbol_state')->where('stock_id', $stock->id)->value('consecutive_no_data'));
         }
 
+        config(['fundamentals.yahoo_no_data_skip_threshold' => '2']);
         $recoveryRun = FundamentalUpdateRun::query()->create(['trigger' => 'admin_manual_yahoo', 'scope' => 'manual_stock', 'status' => 'queued']);
         FundamentalUpdateJob::query()->create(['run_id' => $recoveryRun->id, 'stock_id' => $stock->id, 'cadence' => 'quarterly', 'status' => 'queued']);
         $recovery = Mockery::mock(FundamentalHistoricalIngestService::class);
@@ -890,5 +895,66 @@ class FundamentalUpdateLifecycleTest extends TestCase
                 $this->assertStringContainsString('integer from 1 to 1000', $exception->getMessage());
             }
         }
+    }
+
+    public function test_invalid_threshold_prevents_direct_run_creation_and_processing_side_effects(): void
+    {
+        config(['fundamentals.yahoo_no_data_skip_threshold' => '2.5']);
+        $stock = Stock::query()->create(['symbol' => 'INVALIDCFG', 'exchange' => 'NSE', 'name' => 'Invalid Config']);
+        $updates = app(FundamentalUpdateService::class);
+
+        try {
+            $updates->createRun('manual', 'incremental');
+            $this->fail('Invalid threshold should reject run creation.');
+        } catch (\InvalidArgumentException) {
+            $this->assertSame(0, FundamentalUpdateRun::query()->count());
+            $this->assertSame(0, FundamentalUpdateJob::query()->count());
+        }
+
+        $run = FundamentalUpdateRun::query()->create(['trigger' => 'manual', 'scope' => 'incremental', 'status' => 'queued']);
+        $job = FundamentalUpdateJob::query()->create(['run_id' => $run->id, 'stock_id' => $stock->id, 'cadence' => 'quarterly', 'status' => 'queued']);
+        $ingest = Mockery::mock(FundamentalHistoricalIngestService::class);
+        $ingest->shouldNotReceive('fetch');
+        $this->app->instance(FundamentalHistoricalIngestService::class, $ingest);
+
+        try {
+            app(FundamentalUpdateService::class)->process($run, 1);
+            $this->fail('Invalid threshold should reject direct processing.');
+        } catch (\InvalidArgumentException) {
+            $this->assertSame('queued', $run->fresh()->status);
+            $this->assertSame('queued', $job->fresh()->status);
+            $this->assertSame(0, (int) $job->fresh()->attempts);
+        }
+    }
+
+    public function test_invalid_threshold_prevents_scheduled_reconciliation_and_direct_backlog_mutation(): void
+    {
+        config(['fundamentals.yahoo_no_data_skip_threshold' => '0']);
+        $stock = Stock::query()->create(['symbol' => 'INVALIDQUEUE', 'exchange' => 'NSE', 'name' => 'Invalid Queue']);
+        $run = FundamentalUpdateRun::query()->create(['trigger' => 'scheduled', 'scope' => 'incremental', 'status' => 'running']);
+        $job = FundamentalUpdateJob::query()->create([
+            'run_id' => $run->id, 'stock_id' => $stock->id, 'cadence' => 'quarterly',
+            'status' => 'retry', 'attempts' => 3, 'next_attempt_at' => now()->subMinute(),
+        ]);
+        $ingest = Mockery::mock(FundamentalHistoricalIngestService::class);
+        $ingest->shouldNotReceive('fetch');
+        $this->app->instance(FundamentalHistoricalIngestService::class, $ingest);
+        $updates = app(FundamentalUpdateService::class);
+
+        foreach ([
+            fn () => $updates->processScheduledIncremental(1),
+            fn () => $updates->reconcileBacklog(3),
+        ] as $entryPoint) {
+            try {
+                $entryPoint();
+                $this->fail('Invalid threshold should reject backlog processing.');
+            } catch (\InvalidArgumentException) {
+                $this->assertSame('running', $run->fresh()->status);
+                $this->assertSame('retry', $job->fresh()->status);
+                $this->assertSame(3, (int) $job->fresh()->attempts);
+            }
+        }
+        $this->assertSame(1, FundamentalUpdateRun::query()->count());
+        $this->assertSame(1, FundamentalUpdateJob::query()->count());
     }
 }

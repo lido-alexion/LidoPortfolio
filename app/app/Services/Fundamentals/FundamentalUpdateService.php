@@ -70,6 +70,18 @@ class FundamentalUpdateService
 
     public function createRun(string $trigger = 'manual', string $scope = 'incremental', ?int $stockId = null, int $limit = 25): ?FundamentalUpdateRun
     {
+        $this->yahooNoDataSkipThreshold();
+
+        return $this->createRunWithValidatedThreshold($trigger, $scope, $stockId, $limit);
+    }
+
+    /**
+     * Build a run after the caller has validated the active skip threshold.
+     * Scheduled callers validate before backlog reconciliation and use that
+     * same threshold snapshot for the processing slice that follows.
+     */
+    private function createRunWithValidatedThreshold(string $trigger, string $scope, ?int $stockId, int $limit): ?FundamentalUpdateRun
+    {
         $settings = $this->fundamentals->settings();
         $query = Stock::query()
             ->effectivelyActive()
@@ -236,6 +248,7 @@ class FundamentalUpdateService
             }
 
             try {
+                $skipThreshold = $this->yahooNoDataSkipThreshold();
                 $settings = $this->fundamentals->settings();
                 $this->reconcileBacklogLocked(min(3, (int) $settings->max_attempts));
 
@@ -252,7 +265,7 @@ class FundamentalUpdateService
                     ->first();
 
                 if ($run === null) {
-                    $run = $this->createRun('scheduled', 'incremental', null, $batch);
+                    $run = $this->createRunWithValidatedThreshold('scheduled', 'incremental', null, $batch);
                 }
 
                 if ($run === null) {
@@ -266,7 +279,7 @@ class FundamentalUpdateService
                     ];
                 }
 
-                return $this->processLocked($run, $batch);
+                return $this->processLocked($run, $batch, $skipThreshold);
             } finally {
                 $processLock->release();
             }
@@ -288,6 +301,8 @@ class FundamentalUpdateService
         }
 
         try {
+            $this->yahooNoDataSkipThreshold();
+
             return $this->reconcileBacklogLocked($maxAttempts);
         } finally {
             $lock->release();
@@ -426,7 +441,7 @@ class FundamentalUpdateService
     }
 
     /** @return array<string,mixed> */
-    private function processLocked(FundamentalUpdateRun $run, int $batch = 25): array
+    private function processLocked(FundamentalUpdateRun $run, int $batch = 25, ?int $skipThreshold = null): array
     {
         $settings = $this->fundamentals->settings();
         if ($settings->paused) {
@@ -434,6 +449,8 @@ class FundamentalUpdateService
 
             return ['status' => 'paused', 'processed' => 0];
         }
+
+        $skipThreshold ??= $this->yahooNoDataSkipThreshold();
 
         $run->forceFill(['status' => 'running', 'started_at' => $run->started_at ?? now()])->save();
         $sliceError = null;
@@ -572,7 +589,7 @@ class FundamentalUpdateService
                 }
                 continue;
             }
-            DB::transaction(function () use ($stockId, $run, $cadences, &$newlySkipped): void {
+            DB::transaction(function () use ($stockId, $run, $cadences, $skipThreshold, &$newlySkipped): void {
                 $existing = DB::table('stox_yahoo_fundamental_observations')->where('stock_id', $stockId)->where('run_id', $run->id)->first();
                 $observedCadences = array_values(array_unique(array_filter(array_merge(
                     explode(',', (string) ($existing->cadences ?? '')), $cadences,
@@ -602,7 +619,7 @@ class FundamentalUpdateService
                 $priorDetails = $existing ? (json_decode((string) $existing->details, true) ?: []) : [];
                 $alreadyCounted = ! empty($priorDetails['counted']);
                 $count = (int) ($state->consecutive_no_data ?? 0);
-                $threshold = $this->yahooNoDataSkipThreshold();
+                $threshold = $skipThreshold;
                 if (! $hasPendingSibling && ! $alreadyCounted) {
                     $count++;
                     $wasSkipped = $state?->skipped_at !== null;
@@ -684,7 +701,7 @@ class FundamentalUpdateService
 
         foreach ($newlySkipped as $stockId) {
             $stock = Stock::query()->find($stockId);
-            $threshold = $this->yahooNoDataSkipThreshold();
+            $threshold = $skipThreshold;
             $this->opsAlerts->recordUnattendedFailure(
                 AdminOperationalAlertService::KEY_FUNDAMENTALS_NO_DATA_SKIP,
                 'Yahoo fundamentals symbol needs review',
