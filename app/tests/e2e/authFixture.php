@@ -20,6 +20,16 @@ require dirname(__DIR__, 2).'/vendor/autoload.php';
 $app = require dirname(__DIR__, 2).'/bootstrap/app.php';
 $app->make(Illuminate\Contracts\Console\Kernel::class)->bootstrap();
 
+// The live auth browser suite depends on this readiness configuration to
+// expose the Google identity controls. Fail at fixture setup if Laravel did
+// not load the isolated synthetic values supplied by run-auth-live-e2e.sh.
+if (config('google_oidc.enabled') !== true
+    || config('google_oidc.client_id') !== 'synthetic-client-418.apps.example.test'
+    || config('app.url') !== 'https://stox.test') {
+    fwrite(STDERR, "Auth E2E Google configuration did not load its synthetic ready state.\n");
+    exit(64);
+}
+
 use App\Models\PortfolioProfile;
 use App\Models\User;
 use Illuminate\Support\Facades\Hash;
