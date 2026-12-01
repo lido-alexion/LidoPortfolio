@@ -2502,7 +2502,7 @@ const APP_DOCUMENTATION_BASE = [
         match: (p) => pathStarts(p, '/settings/stocks'),
         summary: 'Admin-only catalogue to review stock-master rows and set admin availability overrides.',
         overview:
-            'Lists non-benchmark `portfolio_stocks` with server-side search and pagination. **System** (`is_active`) reflects stock-master/provider feed state. **Admin override** (`admin_deactivated`) blocks effective availability without changing feed state. **Effective** availability is `is_active AND NOT admin_deactivated`. Activate clears the override only; Deactivate sets the override only. Neither action creates or deletes stocks. Universe price sync remains on Settings → Universe price sync.',
+            'Lists non-benchmark `portfolio_stocks` with server-side search and pagination. Redundant system-inactive BSE rows with a confirmed active NSE counterpart are hidden across all catalogue filters. Their historical records are retained. **System** (`is_active`) reflects stock-master/provider feed state. **Admin override** (`admin_deactivated`) blocks effective availability without changing feed state. **Effective** availability is `is_active AND NOT admin_deactivated`. Activate clears the override only; Deactivate sets the override only. Neither action creates or deletes stocks. Universe price sync remains on Settings → Universe price sync.',
         controls: [
             { name: 'Search', description: 'Debounced symbol/name search against the admin catalogue API.' },
             { name: 'Status filter', description: 'All, effectively active, system inactive, or admin deactivated.' },
