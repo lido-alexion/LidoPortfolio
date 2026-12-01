@@ -4,11 +4,14 @@ namespace Tests\Feature;
 
 use App\Models\TradingStrategy;
 use App\Models\TradingStrategyVersion;
+use App\Models\StrategyScreener;
 use App\Models\User;
 use App\Services\Artifacts\ArtifactBindingService;
 use App\Services\Artifacts\ArtifactRuntimeBindingResolver;
 use App\Services\Artifacts\ArtifactType;
 use App\Services\Artifacts\ReusableArtifactLifecycleService;
+use App\Services\Artifacts\StrategyArtifactRegistry;
+use App\Services\Strategy\StrategyReadinessService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Tests\TestCase;
 
@@ -125,6 +128,137 @@ class ArtifactRuntimeBindingResolverTest extends TestCase
         $this->assertSame($binding->active_revision_id, $binding->fresh()->active_revision_id);
     }
 
+    public function test_prospective_strategy_projection_uses_exact_screener_dependency_version_and_failed_upgrade_rolls_back(): void
+    {
+        $owner = User::factory()->create();
+        $profile = $this->defaultPortfolioFor($owner);
+        $lifecycle = app(ReusableArtifactLifecycleService::class);
+        $bindings = app(ArtifactBindingService::class);
+
+        $screenerV1 = $lifecycle->publish($lifecycle->createDraft(
+            $owner, ArtifactType::SCREENER, 'pinned_quality', 'Pinned Quality', $this->screenerEnvelope('pinned_quality', 50),
+        ), $owner);
+        $screenerBinding = $bindings->bind($profile, $screenerV1, $owner, [], true);
+        $screenerV2 = $lifecycle->publish($lifecycle->createNextDraft($screenerV1, $owner, '1.1.0', $this->screenerEnvelope('pinned_quality', 70)), $owner);
+        $screenerBinding = $bindings->upgrade($screenerBinding, $screenerV2, $owner, 0);
+        $localScreener = \App\Models\Screener::query()->where('reusable_artifact_id', $screenerV1->artifact_id)->firstOrFail();
+        $localCurrentSnapshot = \App\Models\ScreenerVersion::query()->where('screener_id', $localScreener->id)
+            ->where('version', $localScreener->artifact_version)->firstOrFail();
+        $this->assertSame($screenerV2->id, $screenerBinding->activeRevision->artifact_version_id);
+
+        $content = $this->envelope(60);
+        $content['definition']['eligibility_sources'] = [[
+            'screener_slug' => 'pinned_quality', 'enabled' => true,
+        ]];
+        $strategyV1 = $lifecycle->publish($lifecycle->createDraft(
+            $owner, ArtifactType::STRATEGY, 'prospective_identity', 'Prospective Identity', $content,
+        ), $owner, [['kind' => 'uses_screener', 'artifact_version_id' => $screenerV1->id]]);
+        $strategyBinding = $bindings->bind($profile, $strategyV1, $owner, [], true);
+        $projected = TradingStrategy::query()->where('reusable_artifact_id', $strategyV1->artifact_id)->firstOrFail();
+        $projectedVersion = $projected->activeVersion()->firstOrFail();
+        $link = StrategyScreener::query()->where('strategy_version_id', $projectedVersion->id)->sole();
+        $exactSnapshot = \App\Models\ScreenerVersion::query()->findOrFail($link->screener_version_id);
+        $this->assertSame($screenerV1->id, $exactSnapshot->metadata_json['reusable_artifact_version_id']);
+        $this->assertNotSame($localCurrentSnapshot->id, $exactSnapshot->id);
+        $this->assertSame($screenerBinding->active_revision_id, $screenerBinding->fresh()->active_revision_id);
+        $exported = app(StrategyArtifactRegistry::class)->exportOne($projected->slug, $profile);
+        $this->assertSame('pinned_quality', $exported['definition']['eligibility_sources'][0]['screener_slug']);
+        $readinessBefore = app(StrategyReadinessService::class)->assess($projected, $projectedVersion);
+        $this->assertSame('ready', $readinessBefore['status']);
+
+        // Prospective export → next Draft carries the exact dependency pin forward.
+        $nextContent = $exported;
+        $nextContent['definition']['recommendation_rules']['buy_threshold'] = 61;
+        $nextDraft = $lifecycle->createNextDraft($strategyV1, $owner, '1.1.0', $nextContent);
+        $this->assertSame($screenerV1->id, $nextDraft->dependencies->sole()->target_artifact_version_id);
+        $otherScreener = $lifecycle->publish($lifecycle->createDraft(
+            $owner, ArtifactType::SCREENER, 'other_quality', 'Other Quality', $this->screenerEnvelope('other_quality', 45),
+        ), $owner);
+        $nextStrategy = $lifecycle->publish($nextDraft, $owner, [[
+            'kind' => 'uses_screener', 'artifact_version_id' => $otherScreener->id,
+        ]]);
+
+        try {
+            $bindings->upgrade($strategyBinding, $nextStrategy, $owner, 0);
+            $this->fail('An unresolvable pinned Screener reference must fail closed.');
+        } catch (\InvalidArgumentException $error) {
+            $this->assertStringContainsString('exactly one pinned Screener', $error->getMessage());
+        }
+
+        $this->assertSame($strategyV1->id, $strategyBinding->fresh()->activeRevision->artifact_version_id);
+        $this->assertSame($projectedVersion->id, $projected->fresh()->active_version_id);
+        $this->assertSame($readinessBefore, app(StrategyReadinessService::class)->assess($projected->fresh(), $projectedVersion->fresh()));
+        $this->assertSame($screenerV1->id, $exactSnapshot->metadata_json['reusable_artifact_version_id']);
+
+        // A second local copy of the exact immutable Screener snapshot is ambiguous.
+        $duplicateSnapshot = $exactSnapshot->replicate();
+        $duplicateSnapshot->version = (int) \App\Models\ScreenerVersion::query()
+            ->where('screener_id', $localScreener->id)->max('version') + 1;
+        $duplicateSnapshot->save();
+        $matchingDraft = $lifecycle->createNextDraft($strategyV1, $owner, '1.2.0', $exported);
+        $matchingStrategy = $lifecycle->publish($matchingDraft, $owner);
+        try {
+            $bindings->upgrade($strategyBinding, $matchingStrategy, $owner, 0);
+            $this->fail('Duplicate local snapshots for one pinned version must fail closed.');
+        } catch (\InvalidArgumentException $error) {
+            $this->assertStringContainsString('exactly one matching Portfolio runtime version', $error->getMessage());
+        }
+        $this->assertSame($strategyV1->id, $strategyBinding->fresh()->activeRevision->artifact_version_id);
+
+        // A legacy ID and portable slug that point at different Screeners cannot be normalized away.
+        $conflict = $this->envelope(62);
+        $conflict['definition']['eligibility_sources'] = [[
+            'screener_id' => $localScreener->id, 'screener_slug' => 'other_quality', 'enabled' => true,
+        ]];
+        $conflictVersion = $lifecycle->publish($lifecycle->createDraft(
+            $owner, ArtifactType::STRATEGY, 'conflicting_identity', 'Conflicting Identity', $conflict,
+        ), $owner, [['kind' => 'uses_screener', 'artifact_version_id' => $screenerV1->id]]);
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('conflicting local and portable identities');
+        $bindings->bind($profile, $conflictVersion, $owner, [], true);
+    }
+
+    public function test_strategy_content_cannot_spoof_legacy_projection_marker_for_eligibility_or_exit_screeners(): void
+    {
+        $owner = User::factory()->create();
+        $profile = $this->defaultPortfolioFor($owner);
+        $lifecycle = app(ReusableArtifactLifecycleService::class);
+        $bindings = app(ArtifactBindingService::class);
+        $target = $lifecycle->publish($lifecycle->createDraft(
+            $owner, ArtifactType::SCREENER, 'marker_target', 'Marker Target', $this->screenerEnvelope('marker_target', 50),
+        ), $owner);
+        $bindings->bind($profile, $target, $owner, [], true);
+
+        foreach (['eligibility', 'exit'] as $referenceKind) {
+            $content = $this->envelope(60);
+            $spoof = ['screener_slug' => 'missing_screener', '__legacy_unpinned_projection' => true, 'enabled' => true];
+            if ($referenceKind === 'eligibility') {
+                $content['definition']['eligibility_sources'] = [$spoof];
+            } else {
+                $content['definition']['exit_strategy'] = [
+                    'enabled' => true,
+                    'mode' => 'any',
+                    'rules' => [['key' => 'screener_exit', ...$spoof]],
+                ];
+            }
+            $strategy = $lifecycle->publish($lifecycle->createDraft(
+                $owner, ArtifactType::STRATEGY, 'marker_spoof_'.$referenceKind, 'Marker Spoof', $content,
+            ), $owner, [['kind' => 'uses_screener', 'artifact_version_id' => $target->id]]);
+
+            try {
+                $bindings->bind($profile, $strategy, $owner, [], true);
+                $this->fail("A supplied legacy marker must not bypass {$referenceKind} dependency pin resolution.");
+            } catch (\InvalidArgumentException $error) {
+                $this->assertStringContainsString(
+                    $referenceKind === 'eligibility'
+                        ? 'Cannot resolve Screener reference'
+                        : 'exactly one pinned Screener artifact version',
+                    $error->getMessage(),
+                );
+            }
+        }
+    }
+
     /** @return array{0:TradingStrategy,1:TradingStrategyVersion} */
     private function legacyStrategy(int $profileId): array
     {
@@ -165,6 +299,25 @@ class ArtifactRuntimeBindingResolverTest extends TestCase
                 ]],
                 'eligibility_sources' => [],
                 'recommendation_rules' => ['buy_threshold' => $threshold],
+            ],
+        ];
+    }
+
+    private function screenerEnvelope(string $slug, int $minimumRsi): array
+    {
+        return [
+            'schema_version' => '1.0',
+            'artifact_type' => 'screener',
+            'slug' => $slug,
+            'name' => 'Pinned Quality',
+            'metadata' => ['scope' => 'account', 'status' => 'draft', 'origin' => 'user'],
+            'definition' => [
+                'root' => [
+                    'type' => 'condition',
+                    'left' => ['indicator' => 'rsi', 'params' => ['period' => 14]],
+                    'operator' => 'gte',
+                    'right' => ['type' => 'constant', 'value' => $minimumRsi],
+                ],
             ],
         ];
     }
