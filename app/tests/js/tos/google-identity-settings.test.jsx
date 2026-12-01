@@ -9,108 +9,206 @@ vi.mock('../../../resources/js/src/api', () => ({ default: { get: vi.fn(), post:
 vi.mock('../../../resources/js/src/auth/csrf', () => ({ ensureCsrfCookie: vi.fn().mockResolvedValue(undefined) }));
 
 beforeEach(() => {
-    cleanup();
-    vi.clearAllMocks();
+    cleanup(); vi.clearAllMocks();
     document.querySelectorAll('script[data-google-identity]').forEach(script => script.remove());
     delete window.google;
+    api.get.mockImplementation(path => Promise.resolve({ data: path.endsWith('/config') ? { enabled: true } : { linked: false, email: null } }));
 });
 
-it('keeps Google identity controls and the provider script absent while disabled', async () => {
-    api.get.mockImplementation(async path => path.endsWith('/config')
-        ? { data: { enabled: false } }
-        : { data: { linked: false, email: null } });
+it('hides all controls while Google sign-in is disabled', async () => {
+    api.get.mockImplementation(path => Promise.resolve({ data: path.endsWith('/config') ? { enabled: false } : { linked: false } }));
     render(<GoogleIdentitySettings />);
     await waitFor(() => expect(api.get).toHaveBeenCalledTimes(2));
-    expect(screen.getByRole('region', { name: 'Google sign-in settings', hidden: true })).toHaveClass('d-none');
+    expect(screen.queryByRole('region', { name: 'Google sign-in settings' })).not.toBeInTheDocument();
     expect(document.querySelector('script[data-google-identity]')).toBeNull();
 });
 
-it('keeps linking disabled until a nonempty password is entered', async () => {
-    api.get.mockImplementation(async path => path.endsWith('/config')
-        ? { data: { enabled: true } }
-        : { data: { linked: false, email: null } });
+it('reveals password verification, explains the disabled reason, then clears password after successful verification', async () => {
+    api.post.mockResolvedValue({ data: { authorization: 'a'.repeat(64) } });
     render(<GoogleIdentitySettings />);
-    const link = await screen.findByRole('button', { name: 'Link Google account' });
-    expect(link).toBeDisabled();
-    fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: '   ' } });
-    expect(link).toBeDisabled();
-    fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: 'synthetic-password' } });
-    expect(link).toBeEnabled();
-    fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: '' } });
-    expect(link).toBeDisabled();
-    expect(api.post).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole('button', { name: 'Link with Google' }));
+    const verify = screen.getByRole('button', { name: 'Verify' });
+    expect(verify).toBeDisabled();
+    expect(verify.parentElement).toHaveAttribute('aria-describedby', 'google-identity-action-tooltip-text');
+    expect(screen.getByRole('tooltip')).toHaveTextContent('at least 8 characters');
+    expect(screen.getByRole('tooltip')).toBeVisible();
+    const field = screen.getByLabelText('Confirm your StoX password');
+    fireEvent.change(field, { target: { value: '1234567' } });
+    expect(verify).toBeDisabled();
+    expect(screen.getByRole('tooltip')).toHaveTextContent('at least 8 characters');
+    fireEvent.change(field, { target: { value: '!@#$%^&*' } });
+    expect(verify).toBeEnabled();
+    fireEvent.click(verify);
+    await screen.findByText('Password verified. Continue with Google to finish linking.');
+    expect(screen.queryByLabelText('Confirm your StoX password')).not.toBeInTheDocument();
+    expect(api.post).toHaveBeenCalledWith('/auth/google/link/verify', { password: '!@#$%^&*' }, { skipErrorToast: true });
+    expect(api.post).not.toHaveBeenCalledWith('/auth/google/link', expect.objectContaining({ password: expect.anything() }));
 });
 
-it('completes Google linking only after password reauthentication', async () => {
+it('cancels pending authorization and ignores a stale Google callback', async () => {
     let callback;
-    window.google = { accounts: { id: {
-        initialize: options => { callback = options.callback; },
-        renderButton: element => { element.textContent = 'Continue with Google'; },
-    } } };
-    api.get.mockImplementation(async path => path.endsWith('/config')
-        ? { data: { enabled: true } }
-        : { data: { linked: false, email: null } });
-    api.post.mockResolvedValue({ data: { challenge_id: 'challenge', client_id: 'client', nonce: 'nonce', enabled: true } });
+    window.google = { accounts: { id: { initialize: options => { callback = options.callback; }, renderButton: el => { el.textContent = 'Google provider'; } } } };
+    api.post.mockImplementation(path => Promise.resolve({ data: path.endsWith('/verify') ? { authorization: 'a'.repeat(64) } : { challenge_id: 'challenge', client_id: 'client', nonce: 'nonce', enabled: true } }));
     render(<GoogleIdentitySettings />);
-    fireEvent.change(await screen.findByLabelText('Confirm your StoX password'), { target: { value: 'synthetic-password' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Link Google account' }));
-    await screen.findByText('Continue with Google');
-    const staleProviderCallback = callback;
-    fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: '' } });
-    expect(screen.queryByText('Continue with Google')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Link Google account' })).toBeDisabled();
-    await staleProviderCallback({ credential: 'credential-after-password-clear' });
-    expect(api.post).not.toHaveBeenCalledWith('/auth/google/link', expect.anything());
+    fireEvent.click(await screen.findByRole('button', { name: 'Link with Google' }));
     fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: 'synthetic-password' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Link Google account' }));
-    await screen.findByText('Continue with Google');
-    await staleProviderCallback({ credential: 'credential-from-cancelled-attempt' });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+    await screen.findByText('Google provider');
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel Linking' }));
+    await waitFor(() => expect(api.delete).toHaveBeenCalledWith('/auth/google/link/authorization', { data: { link_authorization: 'a'.repeat(64), challenge_id: 'challenge' }, skipErrorToast: true }));
+    await callback({ credential: 'stale-credential' });
     expect(api.post).not.toHaveBeenCalledWith('/auth/google/link', expect.anything());
-    expect(api.post).toHaveBeenCalledWith('/auth/google/challenge');
-    await callback({ credential: 'synthetic-google-credential' });
-    expect(ensureCsrfCookie).toHaveBeenCalledWith({ force: true });
-    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/auth/google/link', expect.objectContaining({
-        credential: 'synthetic-google-credential', password: 'synthetic-password', challenge_id: 'challenge',
-    })));
+    expect(screen.getByRole('button', { name: 'Link with Google' })).toBeVisible();
 });
 
-it('renders field-specific password validation inline with invalid state', async () => {
+it('cancellation during a pending callback CSRF refresh prevents the link request', async () => {
     let callback;
-    window.google = { accounts: { id: {
-        initialize: options => { callback = options.callback; },
-        renderButton: element => { element.textContent = 'Continue with Google'; },
-    } } };
-    api.get.mockImplementation(async path => path.endsWith('/config')
-        ? { data: { enabled: true } }
-        : { data: { linked: false, email: null } });
-    api.post.mockImplementation(async path => path.endsWith('/challenge')
-        ? { data: { challenge_id: 'challenge', client_id: 'client', nonce: 'nonce', enabled: true } }
-        : Promise.reject({ response: { status: 422, data: { message: 'The given data was invalid.', errors: { password: ['Password does not match the current account.'] } } } }));
+    let finishCsrf;
+    window.google = { accounts: { id: { initialize: options => { callback = options.callback; }, renderButton: el => { el.textContent = 'Google provider'; } } } };
+    api.post.mockImplementation(path => Promise.resolve({ data: path.endsWith('/verify')
+        ? { authorization: 'c'.repeat(64) }
+        : { challenge_id: 'fresh-challenge', client_id: 'client', nonce: 'nonce', enabled: true } }));
+    ensureCsrfCookie.mockImplementationOnce(() => Promise.resolve())
+        .mockImplementationOnce(() => Promise.resolve())
+        .mockImplementationOnce(() => new Promise(resolve => { finishCsrf = resolve; }))
+        .mockImplementation(() => Promise.resolve());
     render(<GoogleIdentitySettings />);
-    const password = await screen.findByLabelText('Confirm your StoX password');
-    fireEvent.change(password, { target: { value: 'wrong-password' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Link Google account' }));
-    await screen.findByText('Continue with Google');
-    await callback({ credential: 'synthetic-google-credential' });
-    expect(await screen.findByRole('alert')).toHaveTextContent('Password does not match the current account.');
-    expect(password).toHaveAttribute('aria-invalid', 'true');
+    fireEvent.click(await screen.findByRole('button', { name: 'Link with Google' }));
+    fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: 'synthetic-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+    await screen.findByText('Google provider');
+    const pendingCallback = callback({ credential: 'synthetic-provider-token' });
+    await waitFor(() => expect(finishCsrf).toBeDefined());
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel Linking' }));
+    finishCsrf();
+    await pendingCallback;
+    expect(api.post).not.toHaveBeenCalledWith('/auth/google/link', expect.anything(), expect.anything());
+    await waitFor(() => expect(api.delete).toHaveBeenCalledWith('/auth/google/link/authorization', { data: { link_authorization: 'c'.repeat(64), challenge_id: 'fresh-challenge' }, skipErrorToast: true }));
+    expect(await screen.findByRole('button', { name: 'Link with Google' })).toBeVisible();
 });
 
-
-it('does not render a provider flow when the password is cleared while the challenge is pending', async () => {
-    let resolveChallenge;
-    window.google = { accounts: { id: { initialize: vi.fn(), renderButton: vi.fn() } } };
-    api.get.mockImplementation(async path => path.endsWith('/config')
-        ? { data: { enabled: true } }
-        : { data: { linked: false, email: null } });
-    api.post.mockImplementation(() => new Promise(resolve => { resolveChallenge = resolve; }));
+it('shows wrong password inline without creating a toast and preserves Google errors inline for retry', async () => {
+    let callback;
+    window.google = { accounts: { id: { initialize: options => { callback = options.callback; }, renderButton: el => { el.textContent = 'Google provider'; } } } };
+    api.post.mockImplementation(path => {
+        if (path.endsWith('/verify')) return Promise.reject({ response: { status: 422, data: { message: 'Password does not match the current account.' } } });
+        if (path.endsWith('/challenge')) return Promise.resolve({ data: { challenge_id: 'challenge', client_id: 'client', nonce: 'nonce', enabled: true } });
+        return Promise.reject({ response: { status: 422, data: { message: 'The verified Google email must match this StoX account.' } } });
+    });
     render(<GoogleIdentitySettings />);
-    const password = await screen.findByLabelText('Confirm your StoX password');
-    fireEvent.change(password, { target: { value: 'synthetic-password' } });
-    fireEvent.click(screen.getByRole('button', { name: 'Link Google account' }));
-    fireEvent.change(password, { target: { value: '' } });
-    resolveChallenge({ data: { challenge_id: 'cancelled', client_id: 'client', nonce: 'nonce', enabled: true } });
-    await screen.findByRole('button', { name: 'Link Google account' });
-    expect(screen.getByRole('button', { name: 'Link Google account' })).toBeDisabled();
-    expect(window.google.accounts.id.renderButton).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole('button', { name: 'Link with Google' }));
+    fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: 'wrong-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Password does not match');
+    expect(screen.getByLabelText('Confirm your StoX password')).toHaveClass('is-invalid');
+    expect(screen.queryByRole('alertdialog')).not.toBeInTheDocument();
+    api.post.mockImplementation(path => {
+        if (path.endsWith('/verify')) return Promise.resolve({ data: { authorization: 'b'.repeat(64) } });
+        if (path.endsWith('/challenge')) return Promise.resolve({ data: { challenge_id: 'challenge', client_id: 'client', nonce: 'nonce' } });
+        return Promise.reject({ response: { status: 422, data: { message: 'The verified Google email must match this StoX account.' } } });
+    });
+    fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: 'correct-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+    await screen.findByText('Google provider');
+    await callback({ credential: 'synthetic-google-credential' });
+    await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent('verified Google email must match'));
+    expect(screen.queryByRole('button', { name: 'Connect with Google' })).not.toBeInTheDocument();
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/auth/google/challenge', { link_authorization: 'b'.repeat(64) }, { skipErrorToast: true }));
+    expect(screen.queryByLabelText('Confirm your StoX password')).not.toBeInTheDocument();
+});
+
+it('gates unlink on a nonempty password and displays a green linked check', async () => {
+    api.get.mockImplementation(path => Promise.resolve({ data: path.endsWith('/config') ? { enabled: true } : { linked: true, email: 'linked@example.test' } }));
+    api.delete.mockRejectedValue({ response: { status: 422, data: { message: 'Current password is incorrect.' } } });
+    render(<GoogleIdentitySettings />);
+    expect(await screen.findByLabelText('Linked')).toBeVisible();
+    const unlink = screen.getByRole('button', { name: 'Unlink Google' });
+    expect(unlink).toBeDisabled();
+    expect(unlink.parentElement).toHaveAttribute('aria-describedby', 'google-identity-action-tooltip-text');
+    expect(screen.getByRole('tooltip')).toHaveTextContent('at least 8 characters');
+    fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: '1234567' } });
+    expect(unlink).toBeDisabled();
+    fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: '!@#$%^&*' } });
+    expect(unlink).toBeEnabled();
+    fireEvent.click(unlink);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Current password is incorrect.');
+    expect(screen.getByLabelText('Confirm your StoX password')).toHaveClass('is-invalid');
+    expect(screen.queryByRole('status')).not.toBeInTheDocument();
+});
+
+it('keeps retryable provider failures on the single GIS control with a fresh challenge', async () => {
+    let callback;
+    window.google = { accounts: { id: { initialize: options => { callback = options.callback; }, renderButton: el => { el.textContent = 'Google provider'; } } } };
+    let challenges = 0;
+    api.post.mockImplementation(path => {
+        if (path.endsWith('/verify')) return Promise.resolve({ data: { authorization: 'd'.repeat(64) } });
+        if (path.endsWith('/challenge')) return Promise.resolve({ data: { challenge_id: `challenge-${++challenges}`, client_id: 'client', nonce: `nonce-${challenges}` } });
+        return Promise.reject({ response: { status: 503, data: { message: 'Google linking is temporarily unavailable.' } } });
+    });
+    render(<GoogleIdentitySettings />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Link with Google' }));
+    fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: 'correct-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+    await screen.findByText('Google provider');
+    await callback({ credential: 'synthetic-provider-token' });
+    await waitFor(() => expect(challenges).toBe(2));
+    expect(screen.getByRole('button', { name: 'Cancel Linking' })).toBeVisible();
+    expect(screen.queryByLabelText('Confirm your StoX password')).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Connect with Google' })).not.toBeInTheDocument();
+    expect(api.post).toHaveBeenCalledWith('/auth/google/challenge', { link_authorization: 'd'.repeat(64) }, { skipErrorToast: true });
+});
+
+it('removes a consumed GIS control until the fresh retry challenge is ready', async () => {
+    let callback;
+    let resolveRetryChallenge;
+    let challenges = 0;
+    window.google = { accounts: { id: { initialize: options => { callback = options.callback; }, renderButton: el => { el.textContent = 'Google provider'; } } } };
+    api.post.mockImplementation(path => {
+        if (path.endsWith('/verify')) return Promise.resolve({ data: { authorization: 'f'.repeat(64) } });
+        if (path.endsWith('/challenge')) {
+            challenges += 1;
+            if (challenges === 1) return Promise.resolve({ data: { challenge_id: 'consumed', client_id: 'client', nonce: 'nonce-1' } });
+            return new Promise(resolve => { resolveRetryChallenge = resolve; });
+        }
+        if (path.endsWith('/link')) return Promise.reject({ response: { status: 422, data: { message: 'The verified Google email must match this StoX account.' } } });
+        return Promise.resolve({ data: {} });
+    });
+    render(<GoogleIdentitySettings />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Link with Google' }));
+    fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: 'correct-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+    await screen.findByText('Google provider');
+    const consumedCallback = callback;
+    await consumedCallback({ credential: 'mismatched-provider-token' });
+    await waitFor(() => expect(challenges).toBe(2));
+    expect(screen.queryByText('Google provider')).not.toBeInTheDocument();
+    expect(screen.getByRole('status')).toHaveTextContent('verified Google email must match');
+
+    resolveRetryChallenge({ data: { challenge_id: 'fresh', client_id: 'client', nonce: 'nonce-2' } });
+    await screen.findByText('Google provider');
+    expect(callback).not.toBe(consumedCallback);
+    api.post.mockImplementation(path => path.endsWith('/challenge')
+        ? Promise.resolve({ data: { challenge_id: 'unexpected', client_id: 'client', nonce: 'nonce-3' } })
+        : Promise.resolve({ data: { linked: true } }));
+    await callback({ credential: 'matching-provider-token' });
+    await screen.findByText('Google sign-in linked to this account.');
+});
+
+it('returns expired proof failures to password verification', async () => {
+    let callback;
+    window.google = { accounts: { id: { initialize: options => { callback = options.callback; }, renderButton: el => { el.textContent = 'Google provider'; } } } };
+    api.post.mockImplementation(path => {
+        if (path.endsWith('/verify')) return Promise.resolve({ data: { authorization: 'e'.repeat(64) } });
+        if (path.endsWith('/challenge')) return Promise.resolve({ data: { challenge_id: 'challenge', client_id: 'client', nonce: 'nonce' } });
+        return Promise.reject({ response: { status: 401, data: { message: 'Authorization expired.' } } });
+    });
+    render(<GoogleIdentitySettings />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Link with Google' }));
+    fireEvent.change(screen.getByLabelText('Confirm your StoX password'), { target: { value: 'correct-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+    await screen.findByText('Google provider');
+    await callback({ credential: 'synthetic-provider-token' });
+    expect(await screen.findByLabelText('Confirm your StoX password')).toBeVisible();
+    expect(screen.getByRole('status')).toHaveTextContent('Verify your password');
 });
