@@ -15,6 +15,18 @@ class YahooFundamentalNoDataSkipAdminTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_admin_status_exposes_the_validated_logical_run_threshold_for_the_dashboard(): void
+    {
+        config(['fundamentals.yahoo_no_data_skip_threshold' => '3']);
+        $admin = User::factory()->admin()->create();
+        $this->defaultPortfolioFor($admin);
+
+        $this->actingAs($admin)->withProfileHeader($admin)
+            ->getJson('/api/v1/admin/fundamentals')
+            ->assertOk()
+            ->assertJsonPath('data.yahoo_no_data_skip_threshold', 3);
+    }
+
     public function test_only_admin_can_remove_a_skip_and_removal_resets_the_counter_with_audit(): void
     {
         $stock = Stock::query()->create(['symbol' => 'SKIPCO', 'exchange' => 'NSE', 'name' => 'Skip Company']);

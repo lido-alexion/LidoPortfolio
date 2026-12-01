@@ -233,6 +233,7 @@ class FundamentalDataController extends Controller
             'bootstrap' => $this->bootstrap->status(),
             'ai_insights' => $this->aiInsights->adminDiagnostics(),
             'exchange_fallbacks' => $this->fundamentals->exchangeFallbackStatus(),
+            'yahoo_no_data_skip_threshold' => $this->updates->yahooNoDataSkipThreshold(),
             'yahoo_no_data_skips' => $skips,
             'yahoo_recent_no_data' => $recentNoData,
         ]));

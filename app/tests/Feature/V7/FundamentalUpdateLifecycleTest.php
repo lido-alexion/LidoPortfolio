@@ -778,4 +778,117 @@ class FundamentalUpdateLifecycleTest extends TestCase
         $this->assertSame(0, DB::table('stox_fundamental_provider_checks')->where('stock_id', $stock->id)->count());
         Carbon::setTestNow();
     }
+
+    public function test_configured_two_run_threshold_skips_after_two_logical_runs_and_alerts_consistently(): void
+    {
+        config(['fundamentals.yahoo_no_data_skip_threshold' => '2']);
+        $stock = Stock::query()->create(['symbol' => 'FASTEMPTY', 'exchange' => 'NSE', 'name' => 'Fast Empty', 'is_benchmark' => false]);
+        $alerts = Mockery::mock(AdminOperationalAlertService::class);
+        $alerts->shouldReceive('recordUnattendedFailure')->once()
+            ->with(AdminOperationalAlertService::KEY_FUNDAMENTALS_NO_DATA_SKIP, Mockery::type('string'), Mockery::on(fn ($message) => str_contains($message, 'threshold 2')), Mockery::type('array'), 'info');
+        $alerts->shouldReceive('syncAndNotify')->once();
+        $this->app->instance(AdminOperationalAlertService::class, $alerts);
+
+        $time = Carbon::parse('2026-01-01 00:00:00');
+        for ($attempt = 1; $attempt <= 2; $attempt++) {
+            Carbon::setTestNow($time);
+            $time = $time->copy()->addDays(31);
+            $run = FundamentalUpdateRun::query()->create(['trigger' => 'scheduled', 'scope' => 'incremental', 'status' => 'queued']);
+            foreach ([FundamentalDataService::CADENCE_QUARTERLY, FundamentalDataService::CADENCE_ANNUAL] as $cadence) {
+                FundamentalUpdateJob::query()->create(['run_id' => $run->id, 'stock_id' => $stock->id, 'cadence' => $cadence, 'status' => 'queued']);
+            }
+            $ingest = Mockery::mock(FundamentalHistoricalIngestService::class);
+            $ingest->shouldReceive('fetch')->twice()->andThrow(new YahooNoDataOutcome('valid empty statements'));
+            $this->app->instance(FundamentalHistoricalIngestService::class, $ingest);
+            app(FundamentalUpdateService::class)->process($run, 2);
+            $this->assertSame($attempt, (int) DB::table('stox_yahoo_fundamental_symbol_state')->where('stock_id', $stock->id)->value('consecutive_no_data'));
+        }
+
+        $recoveryRun = FundamentalUpdateRun::query()->create(['trigger' => 'admin_manual_yahoo', 'scope' => 'manual_stock', 'status' => 'queued']);
+        FundamentalUpdateJob::query()->create(['run_id' => $recoveryRun->id, 'stock_id' => $stock->id, 'cadence' => 'quarterly', 'status' => 'queued']);
+        $recovery = Mockery::mock(FundamentalHistoricalIngestService::class);
+        $recovery->shouldReceive('fetch')->once()->andReturn([[
+            'provider' => 'yahoo', 'statement_type' => 'income_statement', 'cadence' => 'quarterly',
+            'statement_basis' => 'consolidated', 'fact_key' => 'revenue', 'period_end' => '2025-12-31',
+            'availability_date' => '2026-01-20', 'value' => 100,
+        ]]);
+        $recovery->shouldReceive('lastProviderChecked')->andReturn('yahoo');
+        $this->app->instance(FundamentalHistoricalIngestService::class, $recovery);
+        app(FundamentalUpdateService::class)->process($recoveryRun, 1);
+
+        $state = DB::table('stox_yahoo_fundamental_symbol_state')->where('stock_id', $stock->id)->first();
+        $this->assertNotNull($state->skipped_at, 'A successful manual recovery does not silently remove an active skip.');
+        $this->assertSame(0, (int) $state->consecutive_no_data, 'Confirmed data resets the consecutive no-data streak.');
+        $this->assertSame('2 consecutive valid Yahoo no-data outcomes (threshold 2)', $state->skip_reason);
+        $this->assertSame(2, DB::table('stox_yahoo_fundamental_observations')->where('stock_id', $stock->id)->where('outcome', 'no_data')->count());
+        Carbon::setTestNow();
+    }
+
+    public function test_lowered_threshold_skips_existing_streak_once_preserves_existing_skips_and_excludes_future_collection(): void
+    {
+        config(['fundamentals.yahoo_no_data_skip_threshold' => 2]);
+        $stock = Stock::query()->create(['symbol' => 'LOWERED', 'exchange' => 'NSE', 'name' => 'Lowered Threshold', 'is_benchmark' => false]);
+        DB::table('stox_yahoo_fundamental_symbol_state')->insert([
+            'stock_id' => $stock->id, 'consecutive_no_data' => 4,
+            'last_no_data_at' => Carbon::parse('2025-11-01'),
+            'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $alerts = Mockery::mock(AdminOperationalAlertService::class);
+        $alerts->shouldReceive('recordUnattendedFailure')->once()
+            ->with(AdminOperationalAlertService::KEY_FUNDAMENTALS_NO_DATA_SKIP, Mockery::type('string'), Mockery::on(fn ($message) => str_contains($message, 'has 5 consecutive') && str_contains($message, 'threshold 2')), Mockery::type('array'), 'info');
+        $alerts->shouldReceive('syncAndNotify')->once();
+        $this->app->instance(AdminOperationalAlertService::class, $alerts);
+        $nifty = Mockery::mock(\App\Services\Nifty500ConstituentService::class);
+        $nifty->shouldReceive('cachedSymbols')->andReturn([]);
+        $this->app->instance(\App\Services\Nifty500ConstituentService::class, $nifty);
+
+        $run = FundamentalUpdateRun::query()->create(['trigger' => 'scheduled', 'scope' => 'incremental', 'status' => 'queued']);
+        FundamentalUpdateJob::query()->create(['run_id' => $run->id, 'stock_id' => $stock->id, 'cadence' => 'quarterly', 'status' => 'queued']);
+        $ingest = Mockery::mock(FundamentalHistoricalIngestService::class);
+        $ingest->shouldReceive('fetch')->once()->andThrow(new YahooNoDataOutcome('valid empty statements'));
+        $this->app->instance(FundamentalHistoricalIngestService::class, $ingest);
+        $service = app(FundamentalUpdateService::class);
+        $service->process($run, 1);
+
+        $state = DB::table('stox_yahoo_fundamental_symbol_state')->where('stock_id', $stock->id)->first();
+        $this->assertSame(5, (int) $state->consecutive_no_data);
+        $this->assertNotNull($state->skipped_at);
+        $this->assertSame('5 consecutive valid Yahoo no-data outcomes (threshold 2)', $state->skip_reason);
+
+        $alreadySkipped = Stock::query()->create(['symbol' => 'OLD-SKIP', 'exchange' => 'NSE', 'name' => 'Historical Skip', 'is_benchmark' => false]);
+        $originalSkippedAt = Carbon::parse('2025-10-01 12:00:00');
+        DB::table('stox_yahoo_fundamental_symbol_state')->insert([
+            'stock_id' => $alreadySkipped->id, 'consecutive_no_data' => 8,
+            'last_no_data_at' => Carbon::parse('2025-09-30'), 'skipped_at' => $originalSkippedAt,
+            'skip_reason' => 'preserved historical skip reason', 'created_at' => now(), 'updated_at' => now(),
+        ]);
+        $manualRun = FundamentalUpdateRun::query()->create(['trigger' => 'admin_manual_yahoo', 'scope' => 'manual_stock', 'status' => 'queued']);
+        FundamentalUpdateJob::query()->create(['run_id' => $manualRun->id, 'stock_id' => $alreadySkipped->id, 'cadence' => 'quarterly', 'status' => 'queued']);
+        $manualIngest = Mockery::mock(FundamentalHistoricalIngestService::class);
+        $manualIngest->shouldReceive('fetch')->once()->andThrow(new YahooNoDataOutcome('valid empty statements'));
+        $this->app->instance(FundamentalHistoricalIngestService::class, $manualIngest);
+        app(FundamentalUpdateService::class)->process($manualRun, 1);
+        $unchanged = DB::table('stox_yahoo_fundamental_symbol_state')->where('stock_id', $alreadySkipped->id)->first();
+        $this->assertSame('preserved historical skip reason', $unchanged->skip_reason);
+        $this->assertSame($originalSkippedAt->toDateTimeString(), Carbon::parse($unchanged->skipped_at)->toDateTimeString());
+
+        Carbon::setTestNow(now()->addDays(31));
+        $this->assertNull($service->createRun('scheduled', 'incremental'), 'The active skip excludes the symbol after its ordinary no-data cooldown expires.');
+        Carbon::setTestNow();
+    }
+
+    public function test_no_data_threshold_configuration_rejects_invalid_values_and_defaults_to_twenty(): void
+    {
+        $service = app(FundamentalUpdateService::class);
+        $this->assertSame(20, $service->yahooNoDataSkipThreshold());
+        foreach (['0', '-1', '1.5', 'abc', '1001'] as $invalid) {
+            config(['fundamentals.yahoo_no_data_skip_threshold' => $invalid]);
+            try {
+                $service->yahooNoDataSkipThreshold();
+                $this->fail("Expected invalid threshold {$invalid} to be rejected.");
+            } catch (\InvalidArgumentException $exception) {
+                $this->assertStringContainsString('integer from 1 to 1000', $exception->getMessage());
+            }
+        }
+    }
 }
