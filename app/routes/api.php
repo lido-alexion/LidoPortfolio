@@ -227,6 +227,14 @@ Route::middleware(['auth:sanctum', EnsureAuthSessionRole::class])->group(functio
     Route::get('/auth/google/identity', [GoogleIdentityController::class, 'status']);
     Route::post('/auth/google/link', [GoogleIdentityController::class, 'link'])->middleware('throttle:login');
     Route::delete('/auth/google/link', [GoogleIdentityController::class, 'unlink'])->middleware('throttle:login');
+    // Account profile data belongs to the authenticated user, independent of
+    // an Investor portfolio. Admin profile screens use this same API surface.
+    Route::get('/profile', [ProfileController::class, 'show']);
+    Route::put('/profile', [ProfileController::class, 'update']);
+    Route::put('/profile/password', [ProfileController::class, 'updatePassword']);
+    Route::get('/profile/photo', [ProfileController::class, 'photo']);
+    Route::post('/profile/photo', [ProfileController::class, 'uploadPhoto']);
+    Route::delete('/profile/photo', [ProfileController::class, 'deletePhoto']);
 });
 
 Route::middleware(['auth:sanctum', EnsureAuthSessionRole::class, 'active.portfolio'])->group(function () {
@@ -281,13 +289,6 @@ Route::middleware(['auth:sanctum', EnsureAuthSessionRole::class, 'active.portfol
     Route::get('/auth/sessions', [AuthController::class, 'sessions']);
     Route::post('/auth/sessions/logout-others', [AuthController::class, 'logoutOtherSessions']);
     Route::delete('/auth/sessions/{sessionId}', [AuthController::class, 'logoutSession']);
-
-    Route::get('/profile', [ProfileController::class, 'show']);
-    Route::put('/profile', [ProfileController::class, 'update']);
-    Route::put('/profile/password', [ProfileController::class, 'updatePassword']);
-    Route::get('/profile/photo', [ProfileController::class, 'photo']);
-    Route::post('/profile/photo', [ProfileController::class, 'uploadPhoto']);
-    Route::delete('/profile/photo', [ProfileController::class, 'deletePhoto']);
 
     Route::get('/guided-tour', [GuidedTourController::class, 'show']);
     Route::put('/guided-tour', [GuidedTourController::class, 'update']);

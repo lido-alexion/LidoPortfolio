@@ -70,6 +70,18 @@ class RoleSeparatedApplicationTest extends TestCase
         $this->assertSame(0, PortfolioProfile::query()->where('user_id', $admin->id)->count());
     }
 
+    public function test_admin_can_use_own_profile_apis_without_creating_investor_portfolio_state(): void
+    {
+        $admin = $this->makeUser(true);
+        $this->login($admin);
+
+        $this->getJson('/api/profile')->assertOk()->assertJsonPath('data.id', $admin->id);
+        $this->putJson('/api/profile', ['name' => 'Updated Admin'])
+            ->assertOk()->assertJsonPath('data.name', 'Updated Admin');
+        $this->assertSame(0, PortfolioProfile::query()->where('user_id', $admin->id)->count());
+        $this->getJson('/api/portfolios')->assertForbidden();
+    }
+
     public function test_admin_is_rejected_across_investor_domain_apis(): void
     {
         $admin = $this->makeUser(true);
