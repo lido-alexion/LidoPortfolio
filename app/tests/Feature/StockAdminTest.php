@@ -242,6 +242,101 @@ class StockAdminTest extends TestCase
         $this->assertContains($adminOff->id, $ids);
     }
 
+    public function test_admin_catalogue_hides_redundant_inactive_bse_rows_from_every_filter_without_mutating_them(): void
+    {
+        $admin = $this->makeUser(true);
+        $nse = Stock::query()->create([
+            'symbol' => 'CANON', 'exchange' => 'NSE', 'name' => 'Canonical',
+            'isin' => 'INE000A01010', 'is_active' => true, 'is_benchmark' => false,
+            'is_dual_listed' => true,
+        ]);
+        $duplicate = Stock::query()->create([
+            'symbol' => 'DUPBSE', 'exchange' => 'BSE', 'name' => 'Duplicate BSE',
+            'isin' => 'INE000A01010', 'is_active' => false, 'is_benchmark' => false,
+        ]);
+        $genuineInactive = Stock::query()->create([
+            'symbol' => 'REALOFF', 'exchange' => 'BSE', 'name' => 'Genuine Inactive',
+            'isin' => 'INE000A01011', 'is_active' => false, 'is_benchmark' => false,
+        ]);
+        $unconfirmed = Stock::query()->create([
+            'symbol' => 'UNCONF', 'exchange' => 'BSE', 'name' => 'Unconfirmed Pair',
+            'isin' => 'INE000A01012', 'is_active' => false, 'is_benchmark' => false,
+        ]);
+        Stock::query()->create([
+            'symbol' => 'NOTDUAL', 'exchange' => 'NSE', 'name' => 'Not Marked Dual',
+            'isin' => 'INE000A01012', 'is_active' => true, 'is_benchmark' => false,
+            'is_dual_listed' => false,
+        ]);
+        $adminInactive = $this->createStock([
+            'symbol' => 'ADMINOFF', 'exchange' => 'BSE', 'name' => 'Admin Inactive',
+            'isin' => 'INE000A01013', 'is_active' => false, 'admin_deactivated' => true,
+        ]);
+        Stock::query()->create([
+            'symbol' => 'ADMINCAN', 'exchange' => 'NSE', 'name' => 'Admin Canonical',
+            'isin' => 'INE000A01013', 'is_active' => true, 'is_benchmark' => false,
+            'is_dual_listed' => true,
+        ]);
+        $adminDuplicate = $this->createStock([
+            'symbol' => 'ADMINCAN', 'exchange' => 'BSE', 'name' => 'Admin Duplicate',
+            'isin' => 'INE000A01013', 'is_active' => false, 'admin_deactivated' => true,
+        ]);
+
+        Stock::query()->create([
+            'symbol' => 'BNAGROCHEM', 'exchange' => 'NSE', 'name' => 'BN Agrochem',
+            'isin' => 'INE00HZ01029', 'is_active' => true, 'is_benchmark' => false,
+            'is_dual_listed' => true,
+        ]);
+        $transitionDuplicate = Stock::query()->create([
+            'symbol' => 'BNAGROCHEM', 'exchange' => 'BSE', 'name' => 'BN Agrochem old ISIN',
+            'isin' => 'INE00HZ01011', 'is_active' => false, 'is_benchmark' => false,
+        ]);
+        $differentIssuer = Stock::query()->create([
+            'symbol' => 'CANON', 'exchange' => 'BSE', 'name' => 'Same symbol, different issuer',
+            'isin' => 'INE999Z01010', 'is_active' => false, 'is_benchmark' => false,
+        ]);
+        Stock::query()->create([
+            'symbol' => 'CANONNULL', 'exchange' => 'NSE', 'name' => 'Canonical with ISIN',
+            'isin' => 'INE888A01010', 'is_active' => true, 'is_benchmark' => false,
+            'is_dual_listed' => true,
+        ]);
+        $missingIsin = Stock::query()->create([
+            'symbol' => 'CANONNULL', 'exchange' => 'BSE', 'name' => 'Missing ISIN',
+            'isin' => null, 'is_active' => false, 'is_benchmark' => false,
+        ]);
+
+        $all = $this->actingAs($admin)->getJson('/api/admin/stocks?status=all&per_page=50')->assertOk();
+        $ids = collect($all->json('data'))->pluck('id')->all();
+        $this->assertContains($nse->id, $ids);
+        $this->assertNotContains($duplicate->id, $ids);
+        $this->assertContains($genuineInactive->id, $ids);
+        $this->assertContains($unconfirmed->id, $ids);
+        $this->assertNotContains($adminInactive->id, $ids);
+        $this->assertNotContains($adminDuplicate->id, $ids);
+        $this->assertNotContains($transitionDuplicate->id, $ids);
+        $this->assertContains($differentIssuer->id, $ids);
+        $this->assertContains($missingIsin->id, $ids);
+        $adminPayload = collect($all->json('data'))->firstWhere('id', $adminInactive->id);
+        $this->assertNull($adminPayload);
+
+        $this->getJson('/api/admin/stocks?status=inactive&exchange=BSE&per_page=1&page=1')
+            ->assertOk()->assertJsonPath('total', 4)->assertJsonPath('last_page', 4);
+        $this->getJson('/api/admin/stocks?status=inactive&exchange=BSE&per_page=1&page=3')
+            ->assertOk()->assertJsonPath('total', 4);
+        $this->getJson('/api/admin/stocks?status=admin_deactivated&exchange=BSE&per_page=50')
+            ->assertOk()->assertJsonPath('total', 0);
+        $this->getJson('/api/admin/stocks?q=DUPBSE&status=all')
+            ->assertOk()->assertJsonPath('total', 0);
+
+        $this->assertFalse($duplicate->fresh()->is_active);
+        $this->assertFalse($duplicate->fresh()->admin_deactivated);
+        $this->assertFalse($adminInactive->fresh()->is_active);
+        $this->assertTrue($adminInactive->fresh()->admin_deactivated);
+        $this->assertFalse($adminDuplicate->fresh()->is_active);
+        $this->assertTrue($adminDuplicate->fresh()->admin_deactivated);
+        $this->assertSame('INE00HZ01011', $transitionDuplicate->fresh()->isin);
+        $this->assertFalse($transitionDuplicate->fresh()->is_active);
+    }
+
     public function test_admin_catalogue_supports_search_and_pagination(): void
     {
         $admin = $this->makeUser(true);

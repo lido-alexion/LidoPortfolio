@@ -336,6 +336,33 @@ class EquityUniverseService
     {
         $query = Stock::query()
             ->where('is_benchmark', false)
+            ->whereNot(function (Builder $duplicate): void {
+                $duplicate->where('exchange', 'BSE')
+                    ->where('is_active', false)
+                    ->whereExists(function ($nse): void {
+                        $nse->selectRaw('1')
+                            ->from('portfolio_stocks as active_nse')
+                            ->where('active_nse.exchange', 'NSE')
+                            ->where('active_nse.is_active', true)
+                            ->where('active_nse.is_benchmark', false)
+                            ->where('active_nse.is_dual_listed', true)
+                            ->where(function ($identity): void {
+                                $identity->where(function ($isin): void {
+                                    $isin->whereNotNull('portfolio_stocks.isin')
+                                        ->where('portfolio_stocks.isin', '!=', '')
+                                        ->whereColumn('active_nse.isin', 'portfolio_stocks.isin');
+                                })->orWhere(function ($symbolAndIssuer): void {
+                                    $symbolAndIssuer->whereNotNull('portfolio_stocks.isin')
+                                        ->where('portfolio_stocks.isin', '!=', '')
+                                        ->whereNotNull('active_nse.isin')
+                                        ->where('active_nse.isin', '!=', '')
+                                        ->whereColumn('active_nse.symbol', 'portfolio_stocks.symbol')
+                                        // Corporate actions can change the ISIN while retaining the issuer and symbol.
+                                        ->whereRaw('substr(active_nse.isin, 1, 8) = substr(portfolio_stocks.isin, 1, 8)');
+                                });
+                            });
+                    });
+            })
             ->orderBy('symbol')
             ->orderBy('exchange');
 
