@@ -1,6 +1,7 @@
 <?php
 
 return [
+    'yahoo_no_data_skip_threshold' => env('FUNDAMENTALS_YAHOO_NO_DATA_SKIP_THRESHOLD', 20),
     'yahoo' => [
         'python' => env('STOXLA_FUNDAMENTALS_PYTHON', '/var/www/stoxla/shared/python/fundamentals/bin/python'),
         'adapter_script' => env('STOXLA_FUNDAMENTALS_ADAPTER', base_path('scripts/yahoo_fundamentals.py')),
