@@ -37,7 +37,8 @@ test('Draft, share, Fork, archive, and enablement controls retain explicit lifec
     assert.match(library, /AI cannot publish or deploy it/);
     assert.match(library, /Imported .* validated Drafts\. Nothing was published or deployed/);
     assert.match(detail, /Saving never publishes or deploys this artifact/);
-    assert.match(detail, /Exact dependencies JSON array/);
+    assert.match(detail, /Exact dependency pins JSON/);
+    assert.match(detail, /artifact_version_id: dependency\.artifact_version_id/);
     assert.match(detail, /New version Draft/);
     assert.match(detail, />Share</);
     assert.match(detail, />Fork</);

@@ -4672,6 +4672,14 @@
     "url": "/docs/artifact-library.html"
   },
   {
+    "source_id": "product:artifact-library:concept:dependency-version-identity",
+    "title": "Artifact Library",
+    "path": "app/resources/js/src/data/appDocumentation.js",
+    "section": "Dependency version identity",
+    "snippet": "Exact artifact version IDs are returned to the owning Library account only when that dependency version is currently accessible there.",
+    "url": "/docs/artifact-library.html"
+  },
+  {
     "source_id": "product:artifact-library:concept:active-portfolio-context",
     "title": "Artifact Library",
     "path": "app/resources/js/src/data/appDocumentation.js",
@@ -4701,6 +4709,14 @@
     "path": "app/resources/js/src/data/appDocumentation.js",
     "section": "Artifact detail",
     "snippet": "Inspect an immutable version, dependencies, bindings, and available lifecycle actions.",
+    "url": "/docs/artifact-library.html"
+  },
+  {
+    "source_id": "product:artifact-library:control:next-version-draft",
+    "title": "Artifact Library",
+    "path": "app/resources/js/src/data/appDocumentation.js",
+    "section": "Next-version Draft",
+    "snippet": "A new Draft carries forward the published version’s exact dependency pins. Owners can review and edit the exact pin list before publishing; inaccessible, malformed, or duplicate pins are rejected.",
     "url": "/docs/artifact-library.html"
   },
   {

@@ -51,7 +51,11 @@ final class ArtifactLibraryQueryService
         return [
             ...$this->summary($artifact, $versions, $user, $profile),
             'versions' => $versions->sort(fn ($a, $b) => version_compare($b->semver, $a->semver))->values()
-                ->map(fn (ReusableArtifactVersion $version) => $this->version($version))->all(),
+                ->map(fn (ReusableArtifactVersion $version) => $this->version(
+                    $version,
+                    (int) $artifact->owner_user_id === (int) $user->id,
+                    $user,
+                ))->all(),
         ];
     }
 
@@ -111,7 +115,7 @@ final class ArtifactLibraryQueryService
     }
 
     /** @return array<string, mixed> */
-    private function version(ReusableArtifactVersion $version): array
+    private function version(ReusableArtifactVersion $version, bool $owner, User $user): array
     {
         return [
             'id' => $version->id,
@@ -128,6 +132,9 @@ final class ArtifactLibraryQueryService
                 'required' => $dependency->required,
                 'artifact_uuid' => $dependency->targetVersion?->artifact?->artifact_uuid,
                 'artifact_version' => $dependency->targetVersion?->semver,
+                ...($owner && $dependency->targetVersion && $this->access->canAccess($user, $dependency->targetVersion)
+                    ? ['artifact_version_id' => $dependency->target_artifact_version_id]
+                    : []),
                 'indicator_id' => $dependency->indicator_id,
                 'indicator_version' => $dependency->indicator_version,
             ])->values()->all(),

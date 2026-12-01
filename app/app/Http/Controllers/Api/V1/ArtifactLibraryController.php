@@ -135,7 +135,7 @@ class ArtifactLibraryController extends Controller
             $published = $this->lifecycle->publish(
                 $draft,
                 $request->user(),
-                $validated['dependencies'] ?? [],
+                $validated['dependencies'] ?? null,
                 $validated['change_summary'] ?? null,
             );
 

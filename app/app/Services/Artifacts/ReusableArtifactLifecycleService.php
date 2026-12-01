@@ -91,7 +91,7 @@ final class ReusableArtifactLifecycleService
     public function publish(
         ReusableArtifactVersion $draft,
         User $actor,
-        array $dependencies = [],
+        ?array $dependencies = null,
         ?string $changeSummary = null,
     ): ReusableArtifactVersion {
         return DB::transaction(function () use ($draft, $actor, $dependencies, $changeSummary) {
@@ -101,8 +101,19 @@ final class ReusableArtifactLifecycleService
                 throw new InvalidArgumentException('Only a Draft artifact version can be published.');
             }
             $this->assertIntrinsicValidity($draft->artifact, $draft->content_json);
+            $dependencies ??= $draft->dependencies->map(fn (ReusableArtifactDependency $dependency) => [
+                'kind' => $dependency->kind,
+                'artifact_version_id' => $dependency->target_artifact_version_id,
+                'indicator_id' => $dependency->indicator_id,
+                'indicator_version' => $dependency->indicator_version,
+                'required' => $dependency->required,
+            ])->all();
             $normalized = $this->normalizeDependencies($draft, $dependencies);
             $this->assertDag($draft->id, array_filter(array_column($normalized, 'target_artifact_version_id')));
+
+            // A Draft may already contain inherited pins. Publication treats the
+            // requested list as the complete exact set, so replace it atomically.
+            $draft->dependencies()->delete();
 
             $draft->forceFill([
                 'status' => ReusableArtifactVersion::STATUS_PUBLISHED,
@@ -132,14 +143,28 @@ final class ReusableArtifactLifecycleService
         }
         $this->assertTypeAndVersion($published->artifact->artifact_type, $semver);
 
-        return $this->storeDraft(
-            $published->artifact,
-            $actor,
-            $semver,
-            $content ?? $published->content_json,
-            $published->documentation_json ?? [],
-            'Drafted from '.$published->semver,
-        );
+        return DB::transaction(function () use ($published, $actor, $semver, $content) {
+            $draft = $this->storeDraft(
+                $published->artifact,
+                $actor,
+                $semver,
+                $content ?? $published->content_json,
+                $published->documentation_json ?? [],
+                'Drafted from '.$published->semver,
+            );
+            $pins = $published->dependencies->map(fn (ReusableArtifactDependency $dependency) => [
+                'kind' => $dependency->kind,
+                'artifact_version_id' => $dependency->target_artifact_version_id,
+                'indicator_id' => $dependency->indicator_id,
+                'indicator_version' => $dependency->indicator_version,
+                'required' => $dependency->required,
+            ])->all();
+            foreach ($this->normalizeDependencies($draft, $pins) as $pin) {
+                $draft->dependencies()->create($pin);
+            }
+
+            return $draft->fresh(['dependencies']);
+        });
     }
 
     public function fork(ReusableArtifactVersion $source, User $recipient, string $slug, string $name): ReusableArtifactVersion
@@ -239,10 +264,20 @@ final class ReusableArtifactLifecycleService
     private function normalizeDependencies(ReusableArtifactVersion $source, array $dependencies): array
     {
         $out = [];
+        $seenPins = [];
         foreach ($dependencies as $dependency) {
             $targetId = isset($dependency['artifact_version_id']) ? (int) $dependency['artifact_version_id'] : null;
             $indicatorId = isset($dependency['indicator_id']) ? (string) $dependency['indicator_id'] : null;
             $indicatorVersion = isset($dependency['indicator_version']) ? (string) $dependency['indicator_version'] : null;
+            if (($targetId !== null && ($indicatorId !== null || $indicatorVersion !== null))
+                || (($indicatorId === null) !== ($indicatorVersion === null))) {
+                throw new InvalidArgumentException('Dependency must identify exactly one complete artifact or Indicator version pin.');
+            }
+            $pinKey = $targetId !== null ? 'artifact:'.$targetId : 'indicator:'.$indicatorId.'@'.$indicatorVersion;
+            if (isset($seenPins[$pinKey])) {
+                throw new InvalidArgumentException('Dependency pins must identify unique exact versions.');
+            }
+            $seenPins[$pinKey] = true;
             if ($targetId !== null) {
                 $target = ReusableArtifactVersion::query()->with('artifact')->find($targetId);
                 if (! $target || $target->status !== ReusableArtifactVersion::STATUS_PUBLISHED) {
