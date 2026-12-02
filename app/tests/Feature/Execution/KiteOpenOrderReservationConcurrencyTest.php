@@ -6,7 +6,6 @@ use App\Models\BrokerConnection;
 use App\Models\KiteOpenOrderReservation;
 use App\Models\User;
 use App\Services\Execution\KiteOpenOrderReservationLedger;
-use Illuminate\Validation\ValidationException;
 use Symfony\Component\Process\Process;
 use Tests\TestCase;
 
@@ -124,31 +123,6 @@ class KiteOpenOrderReservationConcurrencyTest extends TestCase
         }
     }
 
-    /** Child PHPUnit invocation: a separate PHP process and independent PDO connection. */
-    public function test_concurrent_worker_entrypoint(): void
-    {
-        if (getenv('KITE_RESERVATION_WORKER') !== '1') {
-            self::markTestSkipped('Internal subprocess entrypoint.');
-        }
-
-        $this->requireDisposableMysql();
-
-        $dir = (string) getenv('KITE_RESERVATION_DIR');
-        $index = (int) getenv('KITE_RESERVATION_INDEX');
-        $connection = BrokerConnection::query()->findOrFail((int) getenv('KITE_RESERVATION_CONNECTION'));
-        file_put_contents($dir.'/ready-'.$index, 'ready');
-        $this->awaitFiles($dir, [$index < 2 ? 'go' : 'go-first-use']);
-        \Illuminate\Support\Facades\DB::statement('SET SESSION innodb_lock_wait_timeout = 5');
-        try {
-            (new KiteOpenOrderReservationLedger)->reserve($connection, (string) getenv('KITE_RESERVATION_KEY'), (string) getenv('KITE_RESERVATION_AMOUNT'), (string) getenv('KITE_RESERVATION_CEILING'));
-            $result = 'accepted';
-        } catch (ValidationException $exception) {
-            $result = str_contains($exception->getMessage(), 'account_reservation_capacity_exceeded') ? 'capacity_rejected' : 'unexpected_rejection';
-        }
-        file_put_contents($dir.'/result-'.$index, $result);
-        self::assertContains($result, ['accepted', 'capacity_rejected']);
-    }
-
     private function requireDisposableMysql(): void
     {
         self::assertTrue(app()->environment('testing'), 'Only a testing application may run committed fixtures.');
@@ -165,8 +139,8 @@ class KiteOpenOrderReservationConcurrencyTest extends TestCase
     private function startWorker(string $directory, int $index, int $connectionId, string $key, string $barrier, string $amount = '30', string $ceiling = '100'): Process
     {
         $process = new Process([
-            PHP_BINARY, 'vendor/bin/phpunit', '--no-coverage', '--filter', 'test_concurrent_worker_entrypoint',
-            'tests/Feature/Execution/KiteOpenOrderReservationConcurrencyTest.php',
+            PHP_BINARY, 'vendor/bin/phpunit', '--no-coverage', '--fail-on-empty-test-suite', '--fail-on-skipped', '--fail-on-risky', '--filter', 'test_concurrent_worker_entrypoint',
+            'tests/Support/KiteReservationWorkerTest.php',
         ], dirname(__DIR__, 3), [
             'APP_ENV' => 'testing',
             'KITE_RESERVATION_WORKER' => '1',

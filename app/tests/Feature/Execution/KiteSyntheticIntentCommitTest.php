@@ -183,8 +183,8 @@ class KiteSyntheticIntentCommitTest extends TestCase
         }
 
         $process = new \Symfony\Component\Process\Process([
-            PHP_BINARY, 'vendor/bin/phpunit', '--no-coverage', '--filter', 'test_intent_visibility_worker_entrypoint',
-            'tests/Feature/Execution/KiteSyntheticIntentCommitTest.php',
+            PHP_BINARY, 'vendor/bin/phpunit', '--no-coverage', '--fail-on-empty-test-suite', '--fail-on-skipped', '--fail-on-risky', '--filter', 'test_intent_visibility_worker_entrypoint',
+            'tests/Support/KiteIntentVisibilityWorkerTest.php',
         ], dirname(__DIR__, 3), [
             'APP_ENV' => 'testing',
             'KITE_INTENT_VISIBILITY_WORKER' => '1',
@@ -194,19 +194,6 @@ class KiteSyntheticIntentCommitTest extends TestCase
         $process->setTimeout(20);
         $process->run();
         self::assertSame(0, $process->getExitCode(), $process->getErrorOutput().$process->getOutput());
-    }
-
-    public function test_intent_visibility_worker_entrypoint(): void
-    {
-        if (getenv('KITE_INTENT_VISIBILITY_WORKER') !== '1') {
-            self::markTestSkipped('Internal process visibility entrypoint.');
-        }
-
-        $this->requireDisposableMysql();
-        $key = (string) getenv('KITE_INTENT_VISIBILITY_KEY');
-        $expected = getenv('KITE_INTENT_VISIBILITY_EXPECTED') === 'present';
-        self::assertSame($expected, DB::table('portfolio_tos_orders')->where('submission_key', $key)->limit(1)->exists());
-        self::assertSame($expected, DB::table('stox_kite_open_order_reservations')->where('submission_key', $key)->limit(1)->exists());
     }
 
     private function insertIntent(string $key, PortfolioProfile $profile, TradingRecommendation $recommendation): void
