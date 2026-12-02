@@ -1,4 +1,4 @@
-import { allowProductionSmokeRequest, createLoginTransitionGate, createTransientWelcomeSkipGate, neutralizeProductionSmokeRequest, productionSmokeBlockReason, transientWelcomeSkipPayload } from './productionSmokePolicy.js';
+import { allowProductionSmokeRequest, createLoginTransitionGate, createTransientWelcomeSkipGate, neutralizeGoogleBootstrapConfig, neutralizeProductionSmokeRequest, productionSmokeBlockReason, transientWelcomeSkipPayload } from './productionSmokePolicy.js';
 import { readOnlyReviewHeading } from './productionSmokeSelectors.js';
 import { captureKiteMenuHitTest, createComboPreferenceLifecycleCapture, createGuidedTourResponseCapture, readGuidedTourPayload, safeAuthenticatedSmokeStage, waitForPresetChartGeometry } from './productionSmokeDiagnostics.js';
 
@@ -44,6 +44,9 @@ try {
         const request = route.request();
         const method = request.method();
         const url = request.url();
+        if (login && neutralizeGoogleBootstrapConfig(method, url, baseURL)) {
+            return route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ enabled: false }) });
+        }
         if (neutralizeProductionSmokeRequest(method, url, baseURL, request.postData())) {
             return route.fulfill({ status: 204 });
         }
@@ -64,7 +67,11 @@ try {
         if (claimLoginTransition(method, url, request.postData(), { login: login && nativeLoginSubmitted })) return route.continue();
         if (!allowProductionSmokeRequest(method, url, baseURL, { login })) {
             blocked = true;
-            blockedReasons.add(productionSmokeBlockReason(method, url, baseURL));
+            blockedReasons.add(productionSmokeBlockReason(method, url, baseURL, {
+                loginTransitionEligible: login && nativeLoginSubmitted,
+                loginTransitionClaimed: claimLoginTransition.hasClaimed(),
+                body: request.postData(),
+            }));
             return route.abort();
         }
         return route.continue();

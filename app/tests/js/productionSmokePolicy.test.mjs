@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { allowLoginTransitionRequest, allowProductionSmokeRequest as allowed, allowTransientWelcomeSkipRequest as allowWelcomeSkip, createLoginTransitionGate, createTransientWelcomeSkipGate, neutralizeProductionSmokeRequest as neutralized, productionSmokeBlockReason, summarizeProductionSmokeBlocks, transientWelcomeSkipPayload } from '../e2e/productionSmokePolicy.js';
+import { allowLoginTransitionRequest, allowProductionSmokeRequest as allowed, allowTransientWelcomeSkipRequest as allowWelcomeSkip, createLoginTransitionGate, createTransientWelcomeSkipGate, neutralizeGoogleBootstrapConfig, neutralizeProductionSmokeRequest as neutralized, productionSmokeBlockReason, summarizeProductionSmokeBlocks, transientWelcomeSkipPayload } from '../e2e/productionSmokePolicy.js';
 const base = 'https://stox.example.test';
 test('production smoke permits only same-origin reads and narrow login/telemetry POSTs', () => {
     assert.equal(allowed('GET', `${base}/api/v1/recommendations`, base), true);
@@ -44,8 +44,10 @@ test('production smoke admits only one exact native login transition bootstrap',
         ['PUT', endpoint, body, true],
     ]) assert.equal(allowLoginTransitionRequest(method, url, base, payload, { login: inLogin }), false);
     const gate = createLoginTransitionGate(base);
+    assert.equal(gate.hasClaimed(), false);
     assert.equal(gate('POST', endpoint, body, { login: false }), false);
     assert.equal(gate('POST', endpoint, body, { login: true }), true);
+    assert.equal(gate.hasClaimed(), true);
     assert.equal(gate('POST', endpoint, body, { login: true }), false, 'second transition attempt is blocked');
     assert.equal(gate('POST', `${base}/api/auth/login`, body, { login: true }), false);
 });
@@ -60,6 +62,16 @@ test('production smoke permits actual same-origin telemetry relays without admit
     }
     assert.equal(allowed('POST', `${base}/api/telemetry/orders`, base), false);
     assert.equal(allowed('PUT', `${base}/api/guided-tour`, base), false);
+});
+
+test('native-login smoke suppresses only the exact same-origin Google config bootstrap locally', () => {
+    assert.equal(neutralizeGoogleBootstrapConfig('GET', `${base}/api/auth/google/config`, base), true);
+    for (const [method, url] of [
+        ['POST', `${base}/api/auth/google/config`],
+        ['GET', `${base}/api/auth/google/config?private=1`],
+        ['GET', `${base}/api/auth/google/config/other`],
+        ['GET', 'https://other.example.test/api/auth/google/config'],
+    ]) assert.equal(neutralizeGoogleBootstrapConfig(method, url, base), false);
 });
 
 
@@ -120,8 +132,21 @@ test('blocked production diagnostics discard private request values and unknown 
     assert.equal(productionSmokeBlockReason('PUT', `${base}/api/guided-tour?private_token=do_not_report`, base), 'guided_tour_write');
     assert.equal(productionSmokeBlockReason('GET', 'https://broker.example.test/private-capability?secret=do_not_report', base), 'cross_origin');
     assert.equal(productionSmokeBlockReason('POST', `${base}/api/auth/login`, base), 'late_login_write');
+    assert.equal(productionSmokeBlockReason('POST', `${base}/api/auth/google/challenge`, base), 'google_challenge_write');
     assert.equal(productionSmokeBlockReason('DELETE', `${base}/api/v1/orders/1`, base), 'other_write');
-    const stdout = 'private email password URL body\nAUTHENTICATED_SMOKE_BLOCKED:other_write,cross_origin,secret_value,other_write\nAUTHENTICATED_SMOKE_FAILED:request_safety';
-    assert.deepEqual(summarizeProductionSmokeBlocks(stdout), ['cross_origin', 'other_write']);
+    const transitionUrl = `${base}/api/auth/transition`;
+    const validTransition = JSON.stringify({ transition_id: 'b'.repeat(64) });
+    assert.equal(productionSmokeBlockReason('POST', transitionUrl, base, { body: validTransition }), 'login_transition_out_of_scope');
+    assert.equal(productionSmokeBlockReason('POST', transitionUrl, base, {
+        body: validTransition, loginTransitionEligible: true, loginTransitionClaimed: true,
+    }), 'login_transition_repeat');
+    for (const [method, url, body, context] of [
+        ['PUT', transitionUrl, validTransition, { loginTransitionEligible: true, loginTransitionClaimed: true }],
+        ['POST', `${transitionUrl}?private=1`, validTransition, { loginTransitionEligible: true, loginTransitionClaimed: true }],
+        ['POST', `${transitionUrl}/nested`, validTransition, { loginTransitionEligible: true, loginTransitionClaimed: true }],
+        ['POST', transitionUrl, JSON.stringify({ transition_id: 'b'.repeat(64), private: 'value' }), { loginTransitionEligible: true, loginTransitionClaimed: true }],
+    ]) assert.equal(productionSmokeBlockReason(method, url, base, { ...context, body }), 'other_write');
+    const stdout = 'private email password URL body\nAUTHENTICATED_SMOKE_BLOCKED:other_write,cross_origin,secret_value,google_challenge_write,login_transition_repeat,other_write\nAUTHENTICATED_SMOKE_FAILED:request_safety';
+    assert.deepEqual(summarizeProductionSmokeBlocks(stdout), ['cross_origin', 'google_challenge_write', 'login_transition_repeat', 'other_write']);
     assert.deepEqual(summarizeProductionSmokeBlocks('untrusted private output'), []);
 });
