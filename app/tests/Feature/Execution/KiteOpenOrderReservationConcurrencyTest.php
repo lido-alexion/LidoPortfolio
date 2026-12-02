@@ -118,6 +118,9 @@ class KiteOpenOrderReservationConcurrencyTest extends TestCase
         self::assertSame('mysql', config('database.default'));
         self::assertSame('lidoportfolio_ci', config('database.connections.mysql.database'), 'Use only the canonical disposable CI database.');
         self::assertSame('127.0.0.1', config('database.connections.mysql.host'), 'Use only the loopback CI service.');
+        self::assertSame(3306, (int) config('database.connections.mysql.port'), 'Use only the canonical CI service port.');
+        self::assertSame('root', config('database.connections.mysql.username'), 'Use only the canonical CI service account.');
+        self::assertSame('root', config('database.connections.mysql.password'), 'Use only the canonical CI service credential.');
         self::assertEmpty(config('database.connections.mysql.url'), 'Do not override the dedicated CI connection.');
         self::assertEmpty(config('database.connections.mysql.unix_socket'), 'Do not use a host database socket.');
     }
