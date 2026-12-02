@@ -18,6 +18,9 @@ class NsePriceIdentityEvidence extends NseHistoricalIdentityEvidence
     {
         $symbol = strtoupper(trim((string) ($member['symbol'] ?? '')));
         $isin = strtoupper(trim((string) ($member['isin'] ?? '')));
+        if (! $this->validIsoDate($date)) {
+            return null;
+        }
         $databaseAvailable = false;
         try {
             $databaseAvailable = \Illuminate\Support\Facades\Schema::hasTable('portfolio_stocks')
@@ -26,26 +29,79 @@ class NsePriceIdentityEvidence extends NseHistoricalIdentityEvidence
             // The pure resolver is also used by config and matcher unit tests
             // without a booted database connection.
         }
-        if ($databaseAvailable && preg_match('/\AINE[A-Z0-9]{9}\z/', $isin) && preg_match('/\A\d{4}-\d{2}-\d{2}\z/', $date)) {
-            $stock = Stock::query()->where('symbol', $symbol)->where('exchange', 'NSE')->first();
+        if ($databaseAvailable && preg_match('/\AINE[A-Z0-9]{9}\z/', $isin)) {
+            $stocks = Stock::query()->where('symbol', $symbol)->where('exchange', 'NSE')->limit(2)->get();
+            if ($stocks->count() > 1) {
+                return null;
+            }
+            $stock = $stocks->first();
             if ($stock !== null && strtoupper(trim((string) $stock->isin)) !== $isin) {
-                $transition = DataQualityIssue::query()
+                $transitions = DataQualityIssue::query()
                     ->where('stock_id', $stock->id)->where('issue_type', DataQualityIssue::TYPE_CORPORATE_ACTION)
-                    ->where('issue_status', DataQualityIssue::STATUS_ACCEPTED)->whereDate('ex_date', '>', $date)
-                    ->whereHas('linkedResolution', function ($query) {
-                        $query->whereNotNull('resolved_by')->where('resolution_status', DataQualityIssue::STATUS_ACCEPTED)
-                            ->where('metadata->human_approval_required', true)->where('metadata->auto_resolved', false)
-                            ->whereNotNull('metadata->manual_override_context->historical_isin');
-                    })->with('linkedResolution')->orderByDesc('ex_date')->first();
-                $context = $transition?->linkedResolution?->metadata['manual_override_context'] ?? [];
-                $from = (string) ($context['historical_valid_from'] ?? '');
-                if ($transition !== null && ($context['historical_isin'] ?? null) === $isin
-                    && $date >= $from && $date < $transition->ex_date->toDateString()) {
-                    return strtoupper(trim((string) $stock->isin));
+                    ->where('issue_status', DataQualityIssue::STATUS_ACCEPTED)
+                    ->with('linkedResolution')->get();
+                // Accepted corporate actions without historical ISIN context are
+                // ordinary price adjustments, not identity evidence. They must not
+                // shadow an independently reviewed static identity catalogue.
+                $transitions = $transitions->filter(function (DataQualityIssue $transition): bool {
+                    $context = $transition->linkedResolution?->metadata['manual_override_context'] ?? [];
+
+                    return array_key_exists('historical_isin', $context)
+                        || array_key_exists('historical_valid_from', $context);
+                })->values();
+
+                if ($transitions->isNotEmpty()) {
+                    $intervals = [];
+                    foreach ($transitions as $transition) {
+                        $context = $transition->linkedResolution?->metadata['manual_override_context'] ?? [];
+                        $metadata = $transition->linkedResolution?->metadata ?? [];
+                        if ($transition->linkedResolution === null || $transition->linkedResolution->resolved_by === null
+                            || $transition->linkedResolution->resolution_status !== DataQualityIssue::STATUS_ACCEPTED
+                            || ($metadata['human_approval_required'] ?? false) !== true
+                            || ($metadata['auto_resolved'] ?? true) !== false) {
+                            return null;
+                        }
+                        $from = (string) ($context['historical_valid_from'] ?? '');
+                        $until = $transition->ex_date?->toDateString() ?? '';
+
+                        $historicalIsin = strtoupper(trim((string) ($context['historical_isin'] ?? '')));
+                        if (! preg_match('/\AINE[A-Z0-9]{9}\z/', $historicalIsin)
+                            || ! $this->validIsoDate($from) || ! $this->validIsoDate($until) || $from >= $until) {
+                            return null;
+                        }
+                        $intervals[] = [$historicalIsin, $from, $until];
+                    }
+
+                    // Overlapping approved records are ambiguous even when only one
+                    // happens to contain this lookup date.
+                    usort($intervals, fn (array $left, array $right): int => $left[1] <=> $right[1]);
+                    $matchingIntervals = 0;
+                    $previousUntil = null;
+                    foreach ($intervals as [$historicalIsin, $from, $until]) {
+                        if ($previousUntil !== null && $from < $previousUntil) {
+                            return null;
+                        }
+                        $previousUntil = $previousUntil === null ? $until : max($previousUntil, $until);
+                        if ($historicalIsin === $isin && $date >= $from && $date < $until) {
+                            $matchingIntervals++;
+                        }
+                    }
+
+                    // Once accepted database evidence exists for this stock, it
+                    // owns the decision. Static catalogue fallback must not
+                    // override a conflicting or uncovered approved interval.
+                    return $matchingIntervals === 1 ? strtoupper(trim((string) $stock->isin)) : null;
                 }
             }
         }
 
         return parent::canonicalIsin($member, $date);
+    }
+
+    private function validIsoDate(string $date): bool
+    {
+        $parsed = \DateTimeImmutable::createFromFormat('!Y-m-d', $date);
+
+        return $parsed !== false && $parsed->format('Y-m-d') === $date;
     }
 }
