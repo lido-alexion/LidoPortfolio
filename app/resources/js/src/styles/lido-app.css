@@ -6471,3 +6471,77 @@ td:has(.lido-invested-cell):focus-within .lido-invested-tx-link {
     max-width: 100%;
     white-space: normal;
 }
+
+.google-identity-password-action {
+    width: min(100%, 28rem);
+}
+
+.google-identity-password-action > .form-control {
+    min-height: 2.25rem;
+    border-top-right-radius: 0;
+    border-bottom-right-radius: 0;
+}
+
+.google-identity-action-tooltip {
+    display: flex;
+    position: relative;
+}
+
+.google-identity-action-tooltip > .btn {
+    min-height: 2.25rem;
+    border-top-left-radius: 0;
+    border-bottom-left-radius: 0;
+    white-space: nowrap;
+}
+
+.google-identity-action-tooltip:focus-visible {
+    outline: 2px solid var(--bs-primary, #0d6efd);
+    outline-offset: 2px;
+    border-radius: 0.25rem;
+}
+
+.google-identity-action-tooltip-text {
+    position: absolute;
+    z-index: 10;
+    top: calc(100% + 0.4rem);
+    left: 0;
+    width: max-content;
+    max-width: min(17rem, 80vw);
+    padding: 0.35rem 0.5rem;
+    border-radius: 0.25rem;
+    background: #212529;
+    color: #fff;
+    font-size: 0.75rem;
+    line-height: 1.35;
+    opacity: 0;
+    pointer-events: none;
+    transition: opacity 120ms ease-in-out;
+}
+
+.google-identity-action-tooltip:hover .google-identity-action-tooltip-text,
+.google-identity-action-tooltip:focus-within .google-identity-action-tooltip-text {
+    opacity: 1;
+}
+
+.google-identity-connect-actions {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    gap: 0.5rem;
+    max-width: 100%;
+}
+
+.google-identity-provider {
+    flex: 0 0 120px;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    min-height: 2.5rem;
+    max-width: 100%;
+}
+
+@media (max-width: 320px) {
+    .google-identity-connect-actions {
+        flex-wrap: wrap;
+    }
+}

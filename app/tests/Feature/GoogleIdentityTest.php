@@ -107,10 +107,11 @@ class GoogleIdentityTest extends TestCase
 
     public function test_admin_google_account_endpoints_reach_auth_and_csrf_guards_without_investor_portfolio_access(): void
     {
-        $admin = User::factory()->create(['is_admin' => true]);
+        $admin = User::factory()->create(['is_admin' => true, 'password' => Hash::make('secret')]);
         $this->actingAs($admin)->withHeader('X-Stox-Auth-Context', 'admin');
 
-        $this->postJson('/api/auth/google/challenge')->assertOk()->assertJsonPath('enabled', true);
+        $proof = $this->verifyLinkPassword('secret');
+        $this->postJson('/api/auth/google/challenge', ['link_authorization' => $proof])->assertOk()->assertJsonPath('enabled', true);
         $this->getJson('/api/auth/google/identity')->assertOk()->assertJsonPath('linked', false);
         // Invalid/missing request data reaches controller validation (422),
         // proving the admin request was not rejected by portfolio middleware.
@@ -140,7 +141,6 @@ class GoogleIdentityTest extends TestCase
         // Laravel's test client does not apply Set-Cookie from the response.
         // Carry the rotated browser session forward before issuing another challenge.
         $this->withCookie(config('session.cookie'), session()->getId());
-        $this->withHeader('X-CSRF-TOKEN', session()->token());
         $this->assertDatabaseHas('google_identities', ['user_id' => $user->id, 'issuer' => 'https://accounts.google.com', 'subject' => 'subject-123']);
     }
 
@@ -273,7 +273,14 @@ class GoogleIdentityTest extends TestCase
         $this->app->instance(GoogleOidcVerifier::class, $verifier);
 
         $this->loginAsBrowser($user);
-        $challenge = $this->challenge();
+        $proof = $this->verifyLinkPassword('secret');
+        $record = DB::table('google_link_authorizations')->first();
+        $this->assertSame(hash('sha256', $proof), $record->authorization_hash);
+        $this->assertSame($user->id, $record->user_id);
+        $this->assertSame('investor', $record->role_context);
+        $this->assertSame(hash('sha256', session()->getId()), $record->session_hash);
+        $challenge = $this->linkChallenge($proof);
+        $this->assertNotNull(DB::table('google_link_authorizations')->first()->nonce_hash);
         $this->postJson('/api/auth/google/login', ['credential' => 'token', 'challenge_id' => $challenge])
             ->assertUnprocessable();
         $this->assertSame(1, DB::table('google_oidc_challenges')->count(), 'Wrong-purpose use must not consume the challenge.');
@@ -285,7 +292,7 @@ class GoogleIdentityTest extends TestCase
         $this->get('/sanctum/csrf-cookie')->assertNoContent();
         $this->getJson('/api/auth/csrf-token')->assertOk();
         $this->postJson('/api/auth/google/link', [
-            'credential' => 'token', 'challenge_id' => $challenge, 'password' => 'secret',
+            'credential' => 'token', 'challenge_id' => $challenge, 'link_authorization' => $proof,
         ])->assertOk()->assertJsonPath('linked', true);
         $this->assertDatabaseHas('google_identities', ['user_id' => $user->id, 'subject' => 'bound-subject']);
         $this->assertSame(0, DB::table('google_oidc_challenges')->count());
@@ -294,23 +301,119 @@ class GoogleIdentityTest extends TestCase
     public function test_link_requires_reauthentication_matching_verified_email_and_unique_provider_identity(): void
     {
         $user = User::factory()->create(['email' => 'one@example.test', 'password' => Hash::make('secret')]);
-        $other = User::factory()->create(['email' => 'two@example.test', 'password' => Hash::make('secret')]);
         $verifier = Mockery::mock(GoogleOidcVerifier::class);
-        $verifier->shouldReceive('verify')->once()->andReturn(
-            ['sub' => 'shared-subject', 'email' => 'one@example.test', 'email_verified' => true],
-            ['sub' => 'shared-subject', 'email' => 'two@example.test', 'email_verified' => true],
-        );
+        $verifier->shouldReceive('verify')->once()->andReturn(['sub' => 'shared-subject', 'email' => 'one@example.test', 'email_verified' => true]);
         $this->app->instance(GoogleOidcVerifier::class, $verifier);
 
         $this->loginAsBrowser($user);
-        $challenge = $this->challenge();
-        $this->postJson('/api/auth/google/link', ['credential' => 'token', 'challenge_id' => $challenge, 'password' => 'wrong'])->assertUnprocessable();
-        $this->postJson('/api/auth/google/link', ['credential' => 'token', 'challenge_id' => $challenge, 'password' => 'secret'])->assertOk()->assertJsonPath('linked', true);
+        $wrongProof = $this->postJson('/api/auth/google/link/verify', ['password' => 'wrong'])->assertUnprocessable();
+        $this->assertDatabaseCount('google_link_authorizations', 0);
+        $proof = $this->verifyLinkPassword('secret');
+        $challenge = $this->linkChallenge($proof);
+        $this->get('/sanctum/csrf-cookie')->assertNoContent();
+        $this->getJson('/api/auth/csrf-token')->assertOk();
+        $this->postJson('/api/auth/google/link', ['credential' => 'token', 'challenge_id' => $challenge, 'link_authorization' => $proof])->assertOk()->assertJsonPath('linked', true);
 
-        $this->loginAsBrowser($other);
-        $challenge = $this->challenge();
-        $this->postJson('/api/auth/google/link', ['credential' => 'token', 'challenge_id' => $challenge, 'password' => 'secret'])->assertUnauthorized();
         $this->assertSame(1, DB::table('google_identities')->count());
+    }
+
+    public function test_wrong_google_email_is_inline_failure_and_does_not_link_identity(): void
+    {
+        $user = User::factory()->create(['email' => 'owner@example.test', 'password' => Hash::make('secret')]);
+        $verifier = Mockery::mock(GoogleOidcVerifier::class);
+        $verifier->shouldReceive('verify')->once()->andReturn(['sub' => 'mismatch-subject', 'email' => 'different@example.test', 'email_verified' => true]);
+        $this->app->instance(GoogleOidcVerifier::class, $verifier);
+        $this->loginAsBrowser($user);
+        $proof = $this->verifyLinkPassword('secret');
+        $challenge = $this->linkChallenge($proof);
+        $this->get('/sanctum/csrf-cookie')->assertNoContent();
+        $this->getJson('/api/auth/csrf-token')->assertOk();
+
+        $this->postJson('/api/auth/google/link', [
+            'credential' => 'synthetic', 'challenge_id' => $challenge, 'link_authorization' => $proof,
+        ])->assertUnprocessable()->assertJsonPath('message', 'The verified Google email must match this StoX account.');
+        $this->assertDatabaseCount('google_identities', 0);
+    }
+
+    public function test_wrong_password_after_a_successful_verification_revokes_its_stale_link_proof(): void
+    {
+        $user = User::factory()->create(['email' => 'stale-proof@example.test', 'password' => Hash::make('secret')]);
+        $this->loginAsBrowser($user);
+        $proof = $this->verifyLinkPassword('secret');
+        $challenge = $this->linkChallenge($proof);
+
+        $this->postJson('/api/auth/google/link/verify', ['password' => 'wrong'])->assertUnprocessable();
+        $this->assertDatabaseCount('google_link_authorizations', 0);
+        $this->assertDatabaseCount('google_oidc_challenges', 0);
+        $this->postJson('/api/auth/google/link', [
+            'credential' => 'untrusted', 'challenge_id' => $challenge, 'link_authorization' => $proof,
+        ])->assertStatus(409);
+        $this->assertDatabaseCount('google_identities', 0);
+    }
+
+    public function test_expired_link_authorization_cannot_create_an_oidc_challenge(): void
+    {
+        $user = User::factory()->create(['password' => Hash::make('secret')]);
+        $this->loginAsBrowser($user);
+        $proof = $this->verifyLinkPassword('secret');
+        DB::table('google_link_authorizations')->update(['expires_at' => now()->subSecond()]);
+
+        $this->postJson('/api/auth/google/challenge', ['link_authorization' => $proof])
+            ->assertStatus(409)->assertJsonPath('message', 'Password verification expired. Verify your password again.');
+        $this->assertDatabaseCount('google_oidc_challenges', 0);
+    }
+
+    public function test_cancelled_and_cross_account_authorizations_cannot_link(): void
+    {
+        $first = User::factory()->create(['email' => 'proof-owner@example.test', 'password' => Hash::make('secret')]);
+        $second = User::factory()->create(['email' => 'other-owner@example.test', 'password' => Hash::make('secret')]);
+        $this->loginAsBrowser($first);
+        $proof = $this->verifyLinkPassword('secret');
+        $challenge = $this->linkChallenge($proof);
+        $this->deleteJson('/api/auth/google/link/authorization', ['link_authorization' => $proof, 'challenge_id' => $challenge])->assertOk();
+        $this->assertDatabaseCount('google_link_authorizations', 0);
+        $this->assertDatabaseCount('google_oidc_challenges', 0);
+
+        $proof = $this->verifyLinkPassword('secret');
+        $challenge = $this->linkChallenge($proof);
+        $this->loginAsBrowser($second);
+        $this->postJson('/api/auth/google/link', [
+            'credential' => 'untrusted', 'challenge_id' => $challenge, 'link_authorization' => $proof,
+        ])->assertStatus(409);
+        $this->assertDatabaseCount('google_identities', 0);
+    }
+
+    public function test_mismatched_google_email_consumes_challenge_but_keeps_password_proof_for_retry(): void
+    {
+        $user = User::factory()->create(['email' => 'owner@example.test', 'password' => Hash::make('secret')]);
+        $verifier = Mockery::mock(GoogleOidcVerifier::class);
+        $verifier->shouldReceive('verify')->twice()->andReturn(
+            ['sub' => 'wrong-subject', 'email' => 'other@example.test', 'email_verified' => true],
+            ['sub' => 'right-subject', 'email' => 'owner@example.test', 'email_verified' => true],
+        );
+        $this->app->instance(GoogleOidcVerifier::class, $verifier);
+        $this->loginAsBrowser($user);
+        $proof = $this->verifyLinkPassword('secret');
+        $first = $this->linkChallenge($proof);
+        $this->postJson('/api/auth/google/link', ['credential' => 'token', 'challenge_id' => $first, 'link_authorization' => $proof])
+            ->assertStatus(422)->assertJsonPath('message', 'The verified Google email must match this StoX account.');
+        $this->postJson('/api/auth/google/link', ['credential' => 'token', 'challenge_id' => $first, 'link_authorization' => $proof])->assertStatus(409);
+        $second = $this->linkChallenge($proof);
+        $this->postJson('/api/auth/google/link', ['credential' => 'token', 'challenge_id' => $second, 'link_authorization' => $proof])
+            ->assertOk()->assertJsonPath('linked', true);
+        $this->assertDatabaseHas('google_identities', ['user_id' => $user->id, 'subject' => 'right-subject']);
+        $this->assertDatabaseCount('google_link_authorizations', 0);
+    }
+
+    public function test_password_hash_binding_invalidates_an_unexpired_google_link_proof(): void
+    {
+        $user = User::factory()->create(['password' => Hash::make('secret')]);
+        $this->loginAsBrowser($user);
+        $proof = $this->verifyLinkPassword('secret');
+        DB::table('google_link_authorizations')->where('authorization_hash', hash('sha256', $proof))->update(['password_hash' => str_repeat('0', 64)]);
+        $this->withHeader('X-CSRF-TOKEN', session()->token());
+        $this->postJson('/api/auth/google/challenge', ['link_authorization' => $proof])
+            ->assertStatus(409)->assertJsonPath('message', 'Password verification expired. Verify your password again.');
     }
 
     public function test_unlink_requires_password_and_leaves_native_recovery_method_intact(): void
@@ -331,12 +434,13 @@ class GoogleIdentityTest extends TestCase
         $verifier->shouldReceive('verify')->once()->andReturn(['sub' => 'admin-subject', 'email' => 'admin@example.test', 'email_verified' => true]);
         $this->app->instance(GoogleOidcVerifier::class, $verifier);
 
-        $this->loginAsBrowser($admin);
+        $this->actingAs($admin)->withHeader('X-Stox-Auth-Context', 'admin');
         $identityResponse = $this->getJson('/api/auth/google/identity');
         $this->assertSame(200, $identityResponse->status(), $identityResponse->getContent());
         $identityResponse->assertJsonPath('linked', false);
-        $challenge = $this->challenge();
-        $response = $this->postJson('/api/auth/google/link', ['credential' => 'token', 'challenge_id' => $challenge, 'password' => 'secret']);
+        $proof = $this->verifyLinkPassword('secret');
+        $challenge = $this->linkChallenge($proof);
+        $response = $this->postJson('/api/auth/google/link', ['credential' => 'token', 'challenge_id' => $challenge, 'link_authorization' => $proof]);
         $this->assertSame(200, $response->status(), $response->getContent());
         $this->assertSame(0, DB::table('portfolio_profiles')->count());
     }
@@ -472,6 +576,24 @@ class GoogleIdentityTest extends TestCase
         $cookieName = $baseCookieName.($context === 'admin' ? '-admin' : '');
         $this->withCookie($cookieName, session()->getId());
 
+        return $challengeId;
+    }
+
+    private function verifyLinkPassword(string $password): string
+    {
+        $response = $this->postJson('/api/auth/google/link/verify', ['password' => $password]);
+        $this->assertSame(200, $response->status(), $response->getContent());
+        return $response->json('authorization');
+    }
+
+    private function linkChallenge(string $authorization): string
+    {
+        $challengeId = $this->postJson('/api/auth/google/challenge', ['link_authorization' => $authorization])->assertOk()->json('challenge_id');
+        $record = DB::table('google_oidc_challenges')->where('challenge_hash', hash('sha256', $challengeId))->first();
+        $this->assertSame(hash('sha256', session()->getId()), $record->session_hash);
+        $context = app()->bound('stox.auth_session_context') ? app('stox.auth_session_context') : 'investor';
+        $cookieName = (app()->bound('stox.base_session_cookie') ? app('stox.base_session_cookie') : config('session.cookie')).($context === 'admin' ? '-admin' : '');
+        $this->withCookie($cookieName, session()->getId());
         return $challengeId;
     }
 

@@ -48,6 +48,14 @@ class GoogleIdentityController extends Controller
         if (! in_array($role, ['investor', 'admin'], true) || ($user && (bool) $user->is_admin !== ($role === 'admin'))) {
             return response()->json(['enabled' => false], 400);
         }
+        $linkAuthorization = null;
+        if ($user) {
+            $input = $request->validate(['link_authorization' => ['required', 'string', 'size:64', 'regex:/\A[a-f0-9]{64}\z/']]);
+            $linkAuthorization = DB::table('google_link_authorizations')->where('authorization_hash', hash('sha256', $input['link_authorization']))
+                ->where('user_id', $user->id)->where('session_hash', hash('sha256', $request->session()->getId()))
+                ->where('role_context', $role)->where('password_hash', $this->passwordVersion($user))->whereNull('challenge_hash')->where('expires_at', '>', now())->first();
+            if (! $linkAuthorization) return response()->json(['message' => 'Password verification expired. Verify your password again.'], 409);
+        }
         $transition = null;
         if (! $user) {
             $transition = $request->validate([
@@ -60,6 +68,7 @@ class GoogleIdentityController extends Controller
         }
         try {
             DB::table('google_oidc_challenges')->where('expires_at', '<', now())->delete();
+            DB::table('google_link_authorizations')->where('expires_at', '<', now())->delete();
             DB::table('google_oidc_challenges')->insert([
                 'challenge_hash' => hash('sha256', $challengeId),
                 'session_hash' => hash('sha256', $request->session()->getId()),
@@ -71,6 +80,15 @@ class GoogleIdentityController extends Controller
                 'nonce_ciphertext' => Crypt::encryptString($nonce),
                 'expires_at' => now()->addMinutes(5),
             ]);
+            if ($user) {
+                $bound = DB::table('google_link_authorizations')->where('authorization_hash', $linkAuthorization->authorization_hash)
+                    ->whereNull('challenge_hash')->where('expires_at', '>', now())
+                    ->update(['challenge_hash' => hash('sha256', $challengeId), 'nonce_hash' => hash('sha256', $nonce)]);
+                if ($bound !== 1) {
+                    DB::table('google_oidc_challenges')->where('challenge_hash', hash('sha256', $challengeId))->delete();
+                    return response()->json(['message' => 'Password verification expired. Verify your password again.'], 409);
+                }
+            }
         } catch (\Throwable) {
             return response()->json(['enabled' => false], 503);
         }
@@ -174,12 +192,41 @@ class GoogleIdentityController extends Controller
 
     public function link(Request $request): JsonResponse
     {
-        $data = $request->validate(['credential' => ['required', 'string', 'max:10000'], 'password' => ['required', 'string', 'max:1024'], 'challenge_id' => ['required', 'string', 'size:40']]);
+        $data = $request->validate(['credential' => ['required', 'string', 'max:10000'], 'link_authorization' => ['required', 'string', 'size:64', 'regex:/\A[a-f0-9]{64}\z/'], 'challenge_id' => ['required', 'string', 'size:40']]);
         $user = $request->user();
-        if (! Hash::check($data['password'], $user->password)) return response()->json(['message' => 'Current password is incorrect.'], 422);
+        $role = $request->attributes->get('auth_session_context');
+        $authHash = hash('sha256', $data['link_authorization']);
+        $proof = DB::table('google_link_authorizations')->where('authorization_hash', $authHash)->where('user_id', $user->id)
+            ->where('session_hash', hash('sha256', $request->session()->getId()))->where('role_context', $role)
+            ->where('password_hash', $this->passwordVersion($user))
+            ->where('challenge_hash', hash('sha256', $data['challenge_id']))->where('expires_at', '>', now())->first();
+        if (! $proof || (bool) $user->is_admin !== ($role === 'admin')) return response()->json(['message' => 'Password verification expired. Verify your password again.'], 409);
+        $challengeNonce = DB::table('google_oidc_challenges')->where('challenge_hash', hash('sha256', $data['challenge_id']))
+            ->where('session_hash', hash('sha256', $request->session()->getId()))->where('role_context', $role)
+            ->where('user_id', $user->id)->where('purpose', 'link')->where('expires_at', '>', now())->value('nonce_ciphertext');
+        if (! is_string($challengeNonce) || ! hash_equals((string) $proof->nonce_hash, hash('sha256', Crypt::decryptString($challengeNonce)))) {
+            return response()->json(['message' => 'Password verification expired. Verify your password again.'], 409);
+        }
         try { $claims = $this->consumeAndVerify($request, $data['credential'], $data['challenge_id'], 'link'); }
         catch (RuntimeException) { return response()->json(['message' => 'Google sign-in could not be verified.'], 401); }
-        if (! hash_equals(mb_strtolower($user->email), $claims['email'])) return response()->json(['message' => 'The verified Google email must match this StoX account.'], 422);
+        $claimed = DB::table('google_link_authorizations')->where('authorization_hash', $authHash)->where('user_id', $user->id)
+            ->where('session_hash', hash('sha256', $request->session()->getId()))->where('role_context', $role)
+            ->where('challenge_hash', hash('sha256', $data['challenge_id']))->where('expires_at', '>', now());
+        if (! $claimed->exists()) return response()->json(['message' => 'Password verification expired. Verify your password again.'], 409);
+        if (! hash_equals(mb_strtolower($user->email), $claims['email'])) {
+            // A valid but mismatched provider account consumes its challenge,
+            // while preserving the short-lived password proof for a fresh one.
+            $released = DB::table('google_link_authorizations')->where('authorization_hash', $authHash)->where('user_id', $user->id)
+                ->where('session_hash', hash('sha256', $request->session()->getId()))->where('role_context', $role)
+                ->where('challenge_hash', hash('sha256', $data['challenge_id']))->where('expires_at', '>', now())
+                ->update(['challenge_hash' => null, 'nonce_hash' => null]);
+            if ($released !== 1) return response()->json(['message' => 'Password verification expired. Verify your password again.'], 409);
+            return response()->json(['message' => 'The verified Google email must match this StoX account.'], 422);
+        }
+        $consumed = DB::table('google_link_authorizations')->where('authorization_hash', $authHash)->where('user_id', $user->id)
+            ->where('session_hash', hash('sha256', $request->session()->getId()))->where('role_context', $role)
+            ->where('challenge_hash', hash('sha256', $data['challenge_id']))->where('expires_at', '>', now())->delete();
+        if ($consumed !== 1) return response()->json(['message' => 'Password verification expired. Verify your password again.'], 409);
         try {
             DB::transaction(fn () => DB::table('google_identities')->insert([
                 'user_id' => $user->id, 'issuer' => 'https://accounts.google.com', 'subject' => $claims['sub'],
@@ -188,6 +235,48 @@ class GoogleIdentityController extends Controller
         } catch (QueryException) { return response()->json(['message' => 'This Google account or StoX account is already linked.'], 409); }
         $this->audit->logGoogleIdentity($user, $request, 'linked');
         return response()->json(['linked' => true, 'email' => $claims['email']]);
+    }
+
+    public function verifyLinkPassword(Request $request): JsonResponse
+    {
+        $data = $request->validate(['password' => ['required', 'string', 'max:1024']]);
+        $user = $request->user();
+        $role = $request->attributes->get('auth_session_context');
+        if (! in_array($role, ['investor', 'admin'], true) || (bool) $user->is_admin !== ($role === 'admin')) return response()->json(['message' => 'Use the matching sign-in context for this account.'], 403);
+        $sessionHash = hash('sha256', $request->session()->getId());
+        DB::transaction(function () use ($user, $role, $sessionHash) {
+            $pending = DB::table('google_link_authorizations')->where('user_id', $user->id)->where('session_hash', $sessionHash)->where('role_context', $role)->get(['challenge_hash']);
+            foreach ($pending as $authorization) if ($authorization->challenge_hash) {
+                DB::table('google_oidc_challenges')->where('challenge_hash', $authorization->challenge_hash)->where('user_id', $user->id)->where('purpose', 'link')->delete();
+            }
+            DB::table('google_link_authorizations')->where('user_id', $user->id)->where('session_hash', $sessionHash)->where('role_context', $role)->delete();
+        });
+        if (! Hash::check($data['password'], $user->password)) return response()->json(['message' => 'Password does not match the current account.'], 422);
+        $token = bin2hex(random_bytes(32));
+        DB::table('google_link_authorizations')->where('expires_at', '<', now())->delete();
+        DB::table('google_link_authorizations')->insert([
+            'authorization_hash' => hash('sha256', $token), 'user_id' => $user->id,
+            'password_hash' => $this->passwordVersion($user),
+            'session_hash' => $sessionHash, 'role_context' => $role,
+            'expires_at' => now()->addMinutes(5),
+        ]);
+        return response()->json(['authorization' => $token, 'expires_in' => 300]);
+    }
+
+    public function cancelLink(Request $request): JsonResponse
+    {
+        $data = $request->validate(['link_authorization' => ['required', 'string', 'size:64', 'regex:/\A[a-f0-9]{64}\z/'], 'challenge_id' => ['nullable', 'string', 'size:40']]);
+        $authorization = DB::table('google_link_authorizations')->where('authorization_hash', hash('sha256', $data['link_authorization']))
+            ->where('user_id', $request->user()->id)->where('session_hash', hash('sha256', $request->session()->getId()))
+            ->where('role_context', $request->attributes->get('auth_session_context'))->first(['challenge_hash']);
+        if ($authorization?->challenge_hash) DB::table('google_oidc_challenges')->where('challenge_hash', $authorization->challenge_hash)
+            ->where('session_hash', hash('sha256', $request->session()->getId()))->where('user_id', $request->user()->id)->where('purpose', 'link')->delete();
+        DB::table('google_link_authorizations')->where('authorization_hash', hash('sha256', $data['link_authorization']))
+            ->where('user_id', $request->user()->id)->where('session_hash', hash('sha256', $request->session()->getId()))
+            ->where('role_context', $request->attributes->get('auth_session_context'))->delete();
+        if (! empty($data['challenge_id'])) DB::table('google_oidc_challenges')->where('challenge_hash', hash('sha256', $data['challenge_id']))
+            ->where('session_hash', hash('sha256', $request->session()->getId()))->where('user_id', $request->user()->id)->where('purpose', 'link')->delete();
+        return response()->json(['cancelled' => true]);
     }
 
     public function unlink(Request $request): JsonResponse
@@ -256,5 +345,10 @@ class GoogleIdentityController extends Controller
         return config('google_oidc.enabled') === true
             && is_string(config('google_oidc.client_id')) && trim(config('google_oidc.client_id')) !== ''
             && $secureOrigin;
+    }
+
+    private function passwordVersion(User $user): string
+    {
+        return hash_hmac('sha256', (string) $user->password, (string) config('app.key'));
     }
 }

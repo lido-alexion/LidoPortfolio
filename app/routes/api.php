@@ -223,8 +223,11 @@ Route::post('/ops/browser-errors', [BrowserErrorReportController::class, 'store'
 
 // Account identity changes do not select or create an Investor portfolio; the
 // selected Admin/Investor session context remains the only user boundary.
-Route::middleware(['auth:sanctum', EnsureAuthSessionRole::class])->group(function () {
+Route::middleware(['auth:sanctum', EnsureAuthSessionRole::class])
+    ->withoutMiddleware(\App\Http\Middleware\ResolveActivePortfolio::class)->group(function () {
     Route::get('/auth/google/identity', [GoogleIdentityController::class, 'status']);
+    Route::post('/auth/google/link/verify', [GoogleIdentityController::class, 'verifyLinkPassword'])->middleware('throttle:login');
+    Route::delete('/auth/google/link/authorization', [GoogleIdentityController::class, 'cancelLink'])->middleware('throttle:login');
     Route::post('/auth/google/link', [GoogleIdentityController::class, 'link'])->middleware('throttle:login');
     Route::delete('/auth/google/link', [GoogleIdentityController::class, 'unlink'])->middleware('throttle:login');
     // Account profile data belongs to the authenticated user, independent of

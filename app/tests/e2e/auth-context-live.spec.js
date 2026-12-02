@@ -640,7 +640,7 @@ test('versioned-session browser rejects an in-flight synthetic Google login supe
 });
 
 test('admin profile exposes Google linking in admin context without investor portfolio access', async ({ browser }) => {
-    const context = await browser.newContext();
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 } });
     const page = await context.newPage();
     await page.goto('/auth-blank.html');
     const investor = await login(page, 'investor-a@auth-e2e.example.test');
@@ -651,7 +651,7 @@ test('admin profile exposes Google linking in admin context without investor por
     await page.route('https://accounts.google.com/gsi/client', route => route.fulfill({
         status: 200,
         contentType: 'application/javascript',
-        body: `window.google={accounts:{id:{initialize(o){window.__gisCallback=o.callback},renderButton(el){const b=document.createElement('button');b.textContent='Synthetic Google';el.appendChild(b)}}}};`,
+        body: `window.google={accounts:{id:{initialize(o){window.__gisCallback=o.callback},renderButton(el,options){const b=document.createElement('button');b.textContent='Synthetic Google';b.style.width=options.width+'px';b.style.height='40px';el.appendChild(b)}}}};`,
     }));
     // Select the active account through the same explicit role URL the app
     // offers, so AuthContext and API requests initialize from a real browser
@@ -662,18 +662,124 @@ test('admin profile exposes Google linking in admin context without investor por
     expect(adminGoogleConfig.status, JSON.stringify(adminGoogleConfig.body)).toBe(200);
     expect(adminGoogleConfig.body).toEqual({ enabled: true, client_id: 'synthetic-client-418.apps.example.test' });
     await expect(page.getByRole('region', { name: 'Google sign-in settings' })).toBeVisible();
-    await expect(page.getByLabel('Confirm your StoX password')).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Link with Google' })).toBeVisible();
     expect((await apiCall(page, '/api/profile', { context: 'admin', user: admin.id })).status).toBe(200);
     expect((await apiCall(page, '/api/auth/google/identity', { context: 'admin', user: admin.id })).body.linked).toBeFalsy();
     expect((await apiCall(page, '/api/portfolios', { context: 'admin', user: admin.id })).status).toBe(403);
 
-    await page.getByLabel('Confirm your StoX password').fill(password);
-    await page.getByRole('button', { name: 'Link Google account' }).click();
+    await page.getByRole('button', { name: 'Link with Google' }).click();
+    await expect(page.getByRole('button', { name: 'Cancel Linking' })).toBeVisible();
+    await page.getByRole('button', { name: 'Cancel Linking' }).click();
+    await expect(page.getByRole('button', { name: 'Link with Google' })).toBeVisible();
+    await page.getByRole('button', { name: 'Link with Google' }).click();
+    const passwordField = page.getByLabel('Confirm your StoX password');
+    await expect(passwordField).toBeVisible();
+    const verify = page.getByRole('button', { name: 'Verify' });
+    await expect(verify).toBeDisabled();
+    await expect(page.locator('#google-verify-reason')).toHaveText('Enter at least 8 characters to enable Verify.');
+    // Disabled buttons cannot receive keyboard focus or reliably expose
+    // descriptions, so the focusable wrapper owns the accessible tooltip.
+    const actionTooltip = verify.locator('..');
+    await expect(actionTooltip).toHaveAttribute('tabindex', '0');
+    await expect(actionTooltip).toHaveAttribute('aria-describedby', 'google-identity-action-tooltip-text');
+    await expect(page.getByRole('tooltip')).toHaveText('Enter at least 8 characters to enable Verify.');
+    await actionTooltip.hover();
+    await actionTooltip.focus();
+    await expect(page.getByRole('tooltip')).toHaveCSS('opacity', '1');
+    const checkAttachedGeometry = async () => {
+        const geometry = await passwordField.evaluate(input => {
+            const button = input.parentElement.querySelector('button');
+            const a = input.getBoundingClientRect(); const b = button.getBoundingClientRect();
+            const inputStyle = getComputedStyle(input); const buttonStyle = getComputedStyle(button);
+            return { inputHeight: a.height, buttonHeight: b.height, gap: b.left - a.right,
+                inputLeftRadius: parseFloat(inputStyle.borderTopLeftRadius), inputRightRadius: parseFloat(inputStyle.borderTopRightRadius),
+                buttonLeftRadius: parseFloat(buttonStyle.borderTopLeftRadius), buttonRightRadius: parseFloat(buttonStyle.borderTopRightRadius) };
+        });
+        expect(geometry.inputHeight).toBeCloseTo(geometry.buttonHeight, 0);
+        expect(Math.abs(geometry.gap)).toBeLessThanOrEqual(1);
+        expect(geometry.inputLeftRadius).toBeGreaterThan(0);
+        expect(geometry.inputRightRadius).toBe(0);
+        expect(geometry.buttonLeftRadius).toBe(0);
+        expect(geometry.buttonRightRadius).toBeGreaterThan(0);
+    };
+    await checkAttachedGeometry();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await checkAttachedGeometry();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await passwordField.fill('1234567');
+    await expect(verify).toBeDisabled();
+    await passwordField.fill('12345678');
+    await expect(verify).toBeEnabled();
+    await passwordField.fill('wrong-password-418');
+    await verify.click();
+    await expect(page.getByRole('alert')).toContainText('Password');
+    await expect(passwordField).toHaveClass(/is-invalid/);
+    await passwordField.fill(password);
+    await verify.focus();
+    await expect(verify).toBeFocused();
+    await verify.hover();
+    await expect(verify).toBeEnabled();
+    await verify.click();
+    await expect(page.getByLabel('Confirm your StoX password')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Synthetic Google' }).waitFor();
+    await expect(page.getByRole('button', { name: 'Cancel Linking' })).toBeVisible();
+    await expect(page.getByRole('button', { name: 'Connect with Google' })).toHaveCount(0);
+    const checkProviderCancelGeometry = async () => {
+        const geometry = await page.evaluate(() => {
+            const provider = document.querySelector('.google-identity-provider').getBoundingClientRect();
+            const connect = document.querySelector('.google-identity-provider button').getBoundingClientRect();
+            const cancelButton = document.querySelector('button[aria-label="Cancel Linking"]');
+            const cancel = cancelButton.getBoundingClientRect();
+            const actions = document.querySelector('.google-identity-connect-actions').getBoundingClientRect();
+            const card = document.querySelector('.google-identity-settings .card-body').getBoundingClientRect();
+            const viewportWidth = document.documentElement.clientWidth;
+            return {
+                gap: cancel.left - provider.right,
+                centerDelta: Math.abs((connect.top + connect.bottom) / 2 - (cancel.top + cancel.bottom) / 2),
+                horizontalOverlap: connect.right > cancel.left,
+                withinViewport: provider.left >= 0 && cancel.right <= viewportWidth,
+                noDocumentOverflow: document.documentElement.scrollWidth <= viewportWidth,
+                providerWidth: provider.width,
+                gisButtonWidth: connect.width,
+                cancelWidth: cancel.width,
+                actionsWidth: actions.width,
+                cardBodyWidth: card.width,
+            };
+        });
+        expect(geometry.gap).toBeGreaterThanOrEqual(0);
+        expect(geometry.centerDelta).toBeLessThanOrEqual(2);
+        expect(geometry.horizontalOverlap).toBeFalsy();
+        expect(geometry.withinViewport).toBeTruthy();
+        expect(geometry.noDocumentOverflow).toBeTruthy();
+        expect(geometry.providerWidth).toBe(120);
+        expect(geometry.gisButtonWidth).toBe(120);
+        expect(geometry.actionsWidth).toBeGreaterThanOrEqual(geometry.providerWidth + geometry.cancelWidth);
+        expect(geometry.cardBodyWidth).toBeGreaterThanOrEqual(geometry.actionsWidth);
+    };
+    await checkProviderCancelGeometry();
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await checkProviderCancelGeometry();
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => window.__gisCallback({ credential: 'synthetic-google-token-418' }));
+    await expect(page.getByRole('status')).toContainText('verified Google email must match');
+    expect((await apiCall(page, '/api/auth/google/identity', { context: 'admin', user: admin.id })).body.linked).toBeFalsy();
+    await expect(page.getByLabel('Confirm your StoX password')).toHaveCount(0);
     await page.getByRole('button', { name: 'Synthetic Google' }).waitFor();
     await page.evaluate(() => window.__gisCallback({ credential: 'synthetic-google-admin-token-418' }));
     await expect(page.getByText('Google sign-in linked to this account.')).toBeVisible();
     expect((await apiCall(page, '/api/auth/google/identity', { context: 'admin', user: admin.id })).body)
         .toMatchObject({ linked: true, email: 'admin@auth-e2e.example.test' });
+
+    await page.reload();
+    await expect(page.getByRole('button', { name: 'Unlink Google' })).toBeDisabled();
+    const unlinkGeometry = await page.evaluate(() => {
+        const input = document.querySelector('#google-link-password').getBoundingClientRect();
+        const button = [...document.querySelectorAll('button')].find(item => item.textContent === 'Unlink Google').getBoundingClientRect();
+        return { gap: button.left - input.right, inputTop: input.top, buttonTop: button.top, inputBottom: input.bottom, buttonBottom: button.bottom };
+    });
+    expect(Math.abs(unlinkGeometry.gap)).toBeLessThanOrEqual(1);
+    expect(Math.abs(unlinkGeometry.inputTop - unlinkGeometry.buttonTop)).toBeLessThanOrEqual(1);
+    expect(Math.abs(unlinkGeometry.inputBottom - unlinkGeometry.buttonBottom)).toBeLessThanOrEqual(1);
 
     await page.goto('/profile?auth_context=investor');
     await expect(page).toHaveURL(/\/profile\?auth_context=investor$/);
