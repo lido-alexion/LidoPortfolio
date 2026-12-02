@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Jobs\DiscoverCorporateActionSources;
 use App\Models\CorporateAction;
 use App\Models\DataQualityIssue;
+use App\Models\DataQualityIssueResolution;
 use App\Models\IdentityConflictQuarantine;
 use App\Models\Setting;
 use App\Models\PortfolioProfile;
@@ -423,6 +424,160 @@ class DataQualityApiTest extends TestCase
         ]], 'NSE');
         self::assertSame([$stock->id], array_keys($matched['rows_by_stock_id']));
         self::assertSame([], $matched['historical_stock_ids'], 'The official current ISIN row is ordinary membership, not retroactive historical authorization.');
+    }
+
+    public function test_multiple_accepted_historical_isin_intervals_resolve_the_matching_transition(): void
+    {
+        $stock = $this->createDataQualityStock('CHAINX');
+        $stock->update(['isin' => 'INE000A01003']);
+        $admin = $this->createAdminUser();
+
+        foreach ([
+            ['ex_date' => '2026-03-02', 'valid_from' => '2025-10-13', 'isin' => 'INE000A01001'],
+            ['ex_date' => '2026-11-27', 'valid_from' => '2026-03-02', 'isin' => 'INE000A01002'],
+        ] as $transition) {
+            $this->createAcceptedHistoricalTransition($stock, $admin->id, $transition['ex_date'], $transition['valid_from'], $transition['isin']);
+        }
+
+        $resolver = app(NsePriceIdentityEvidence::class);
+        self::assertSame('INE000A01003', $resolver->canonicalIsin([
+            'symbol' => 'CHAINX', 'isin' => 'INE000A01001',
+        ], '2025-11-01'));
+        self::assertSame('INE000A01003', $resolver->canonicalIsin([
+            'symbol' => 'CHAINX', 'isin' => 'INE000A01002',
+        ], '2026-06-01'));
+        self::assertNull($resolver->canonicalIsin([
+            'symbol' => 'CHAINX', 'isin' => 'INE000A01001',
+        ], '2026-03-02'));
+    }
+
+    public function test_invalid_or_duplicate_historical_intervals_fail_closed(): void
+    {
+        $stock = $this->createDataQualityStock('CHAINNEG');
+        $stock->update(['isin' => 'INE000A01003']);
+        $admin = $this->createAdminUser();
+        $resolver = app(NsePriceIdentityEvidence::class);
+
+        // The acceptance API rejects impossible dates; persisted malformed evidence must also fail closed.
+        $this->createAcceptedHistoricalTransition($stock, $admin->id, '2026-03-02', '2025-02-31', 'INE000A01001');
+        self::assertNull($resolver->canonicalIsin([
+            'symbol' => 'CHAINNEG', 'isin' => 'INE000A01001',
+        ], '2025-03-01'));
+
+        // Two accepted records authorizing the same observed identity/date are ambiguous.
+        $this->createAcceptedHistoricalTransition($stock, $admin->id, '2026-03-02', '2025-10-13', 'INE000A01002');
+        $this->createAcceptedHistoricalTransition($stock, $admin->id, '2026-02-15', '2025-10-13', 'INE000A01002');
+        self::assertNull($resolver->canonicalIsin([
+            'symbol' => 'CHAINNEG', 'isin' => 'INE000A01002',
+        ], '2025-11-01'));
+    }
+
+    public function test_overlapping_intervals_for_different_historical_isins_fail_closed(): void
+    {
+        $stock = $this->createDataQualityStock('CROSSX');
+        $stock->update(['isin' => 'INE000A01003']);
+        $admin = $this->createAdminUser();
+        $this->createAcceptedHistoricalTransition($stock, $admin->id, '2026-03-02', '2025-10-13', 'INE000A01001');
+        $this->createAcceptedHistoricalTransition($stock, $admin->id, '2026-11-27', '2026-02-15', 'INE000A01002');
+        $resolver = app(NsePriceIdentityEvidence::class);
+        self::assertNull($resolver->canonicalIsin(['symbol' => 'CROSSX', 'isin' => 'INE000A01001'], '2025-11-01'));
+        self::assertNull($resolver->canonicalIsin(['symbol' => 'CROSSX', 'isin' => 'INE000A01002'], '2026-06-01'));
+    }
+
+    public function test_duplicate_current_stock_identity_and_static_fallback_conflict_fail_closed(): void
+    {
+        $duplicate = $this->createDataQualityStock('DUPX');
+        $duplicate->update(['isin' => 'INE000A01003']);
+        $resolver = app(NsePriceIdentityEvidence::class);
+        $sameIsinOtherSymbol = $this->createDataQualityStock('DUPY');
+        $sameIsinOtherSymbol->update(['isin' => 'INE000A01003']);
+        $ambiguous = app(BhavcopyStockMatcher::class)->match(collect([$duplicate, $sameIsinOtherSymbol]), [[
+            'symbol' => 'DUPX', 'series' => 'EQ', 'isin' => 'INE000A01003', 'price_date' => '2026-01-01',
+            'scrip_code' => '1',
+        ]], 'NSE');
+        self::assertSame([], $ambiguous['rows_by_stock_id'], 'A repeated current ISIN must not select one stock by symbol order.');
+        self::assertCount(2, $ambiguous['conflicts']);
+
+        // The static catalogue independently authorizes BNAGROCHEM's old ISIN
+        // for Nov. 13, but any accepted database transition evidence owns the
+        // decision, including an uncovered conflicting interval.
+        $stock = $this->createDataQualityStock('BNAGROCHEM');
+        $stock->update(['isin' => 'INE00HZ01029']);
+        $admin = $this->createAdminUser();
+        $this->createAcceptedHistoricalTransition($stock, $admin->id, '2026-11-27', '2026-11-20', 'INE000A01001');
+
+        self::assertNull($resolver->canonicalIsin([
+            'symbol' => 'BNAGROCHEM', 'isin' => 'INE00HZ01011',
+        ], '2026-11-13'));
+    }
+
+    public function test_unrelated_accepted_corporate_action_does_not_shadow_static_identity_catalogue(): void
+    {
+        $stock = $this->createDataQualityStock('BNAGROCHEM');
+        $stock->update(['isin' => 'INE00HZ01029']);
+        $admin = $this->createAdminUser();
+        $issue = $this->createPendingExchangeIssue($stock, [
+            'issue_status' => DataQualityIssue::STATUS_ACCEPTED,
+            'ex_date' => '2026-10-01',
+            'resolved_at' => now(),
+            'resolved_by' => $admin->id,
+        ]);
+        $resolution = DataQualityIssueResolution::query()->create([
+            'issue_id' => $issue->id,
+            'resolution_type' => DataQualityIssueResolution::TYPE_ACCEPTED,
+            'resolution_status' => DataQualityIssue::STATUS_ACCEPTED,
+            'applied_ratio' => 2.0,
+            'resolved_by' => $admin->id,
+            'resolved_at' => now(),
+            'metadata' => ['human_approval_required' => true, 'auto_resolved' => false],
+        ]);
+        $issue->update(['latest_resolution_id' => $resolution->id]);
+
+        self::assertSame('INE00HZ01029', app(NsePriceIdentityEvidence::class)->canonicalIsin([
+            'symbol' => 'BNAGROCHEM', 'isin' => 'INE00HZ01011',
+        ], '2026-11-13'));
+    }
+
+    public function test_legitimate_nonoverlapping_different_isin_intervals_resolve_independently(): void
+    {
+        $stock = $this->createDataQualityStock('CHAINOK');
+        $stock->update(['isin' => 'INE000A01003']);
+        $admin = $this->createAdminUser();
+        $this->createAcceptedHistoricalTransition($stock, $admin->id, '2026-03-02', '2025-10-13', 'INE000A01001');
+        $this->createAcceptedHistoricalTransition($stock, $admin->id, '2026-11-27', '2026-03-02', 'INE000A01002');
+
+        $resolver = app(NsePriceIdentityEvidence::class);
+        self::assertSame('INE000A01003', $resolver->canonicalIsin(['symbol' => 'CHAINOK', 'isin' => 'INE000A01001'], '2025-11-01'));
+        self::assertSame('INE000A01003', $resolver->canonicalIsin(['symbol' => 'CHAINOK', 'isin' => 'INE000A01002'], '2026-06-01'));
+    }
+
+    private function createAcceptedHistoricalTransition(Stock $stock, int $adminId, string $exDate, string $validFrom, string $historicalIsin): DataQualityIssue
+    {
+        $issue = $this->createPendingExchangeIssue($stock, [
+            'issue_status' => DataQualityIssue::STATUS_ACCEPTED,
+            'ex_date' => $exDate,
+            'resolved_at' => now(),
+            'resolved_by' => $adminId,
+        ]);
+        $resolution = DataQualityIssueResolution::query()->create([
+            'issue_id' => $issue->id,
+            'resolution_type' => DataQualityIssueResolution::TYPE_ACCEPTED,
+            'resolution_status' => DataQualityIssue::STATUS_ACCEPTED,
+            'applied_ratio' => 2.0,
+            'resolved_by' => $adminId,
+            'resolved_at' => now(),
+            'metadata' => [
+                'human_approval_required' => true,
+                'auto_resolved' => false,
+                'manual_override_context' => [
+                    'historical_isin' => $historicalIsin,
+                    'historical_valid_from' => $validFrom,
+                ],
+            ],
+        ]);
+        $issue->update(['latest_resolution_id' => $resolution->id]);
+
+        return $issue;
     }
 
     public function test_historical_isin_transition_inputs_are_rejected_as_validation_errors_before_resolution(): void
