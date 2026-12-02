@@ -60,12 +60,12 @@ class KiteSyntheticIntentCommitTest extends TestCase
                 }
             }
             foreach ($this->ownedUsers as $userId) {
-                DB::table('broker_connections')->where('user_id', $userId)->delete();
-                DB::table('trading_recommendations')->whereIn('id', $this->ownedRecommendationIds)->delete();
-                DB::table('portfolio_profiles')->whereIn('id', $this->ownedProfileIds)->delete();
-                DB::table('stocks')->whereIn('id', $this->ownedStockIds)->delete();
-                DB::table('users')->where('id', $userId)->delete();
+                DB::table('portfolio_broker_connections')->where('user_id', $userId)->delete();
             }
+            DB::table('portfolio_tos_recommendations')->whereIn('id', $this->ownedRecommendationIds)->delete();
+            DB::table('portfolio_profiles')->whereIn('id', $this->ownedProfileIds)->delete();
+            DB::table('portfolio_stocks')->whereIn('id', $this->ownedStockIds)->delete();
+            DB::table('portfolio_users')->whereIn('id', $this->ownedUsers)->delete();
         }
         parent::tearDown();
     }
@@ -108,12 +108,17 @@ class KiteSyntheticIntentCommitTest extends TestCase
         try {
             DB::transaction(function () use ($ledger, $connection, $key) {
                 $ledger->reserve($connection, $key, '500.0000', '1000.0000');
-                // A NULL required field makes the intent insert fail after reservation admission.
-                DB::table('portfolio_tos_orders')->insert(['profile_id' => null]);
+                // A NULL required field makes this intent insert fail after reservation admission.
+                try {
+                    DB::table('portfolio_tos_orders')->insert(['profile_id' => null]);
+                } catch (QueryException $exception) {
+                    throw new SyntheticIntentInsertFailure(previous: $exception);
+                }
             });
             self::fail('The invalid intent insert should fail.');
-        } catch (QueryException) {
+        } catch (SyntheticIntentInsertFailure $exception) {
             // Expected failure proves the transaction unwinds after reservation creation.
+            self::assertInstanceOf(QueryException::class, $exception->getPrevious());
         }
 
         self::assertSame(0, DB::transactionLevel());
@@ -215,3 +220,6 @@ class KiteSyntheticIntentCommitTest extends TestCase
         ]);
     }
 }
+
+/** Distinguishes the deliberate invalid intent insert from reservation/query failures. */
+final class SyntheticIntentInsertFailure extends \RuntimeException {}

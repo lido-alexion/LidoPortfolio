@@ -31,9 +31,14 @@ final class KiteOpenOrderReservationLedger
                 throw ValidationException::withMessages(['account' => 'kite_account_changed']);
             }
             $accountId = (string) $locked->broker_user_id;
-            DB::table('stox_kite_reservation_accounts')->insertOrIgnore([
+            // Acquire the account mutex with a write. INSERT IGNORE can leave two
+            // first-use transactions holding shared locks on the duplicate row;
+            // both then upgrade to FOR UPDATE and deadlock. An upsert serializes
+            // the contenders at the unique account key while remaining inside
+            // the reservation transaction (so caller rollback removes a new row).
+            DB::table('stox_kite_reservation_accounts')->upsert([[
                 'broker_account_id' => $accountId, 'created_at' => now(), 'updated_at' => now(),
-            ]);
+            ]], ['broker_account_id'], ['updated_at']);
             $account = DB::table('stox_kite_reservation_accounts')->where('broker_account_id', $accountId)->lockForUpdate()->first();
             if (! $account) {
                 throw ValidationException::withMessages(['account' => 'reservation_lock_unavailable']);

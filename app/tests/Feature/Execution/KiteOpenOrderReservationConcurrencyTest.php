@@ -24,6 +24,7 @@ class KiteOpenOrderReservationConcurrencyTest extends TestCase
         $users = [];
         $connections = [];
         $accountRows = [];
+        $firstUseBrokerId = null;
         $directory = sys_get_temp_dir().'/kite-reservation-'.bin2hex(random_bytes(8));
         mkdir($directory, 0700);
         try {
@@ -64,15 +65,51 @@ class KiteOpenOrderReservationConcurrencyTest extends TestCase
             $retry = $ledger->reserve($connections[$winnerIndex], 'concurrent-'.$winnerIndex, '30', '100');
             self::assertSame('30.0000', $retry->reserved_amount);
             self::assertSame(1, KiteOpenOrderReservation::query()->where('reservation_account_id', $accountRows[0]->id)->where('submission_key', 'concurrent-'.$winnerIndex)->count());
+
+            // First use starts with no account mutex row. Both independent
+            // transactions race to create it, then must serialize capacity admission.
+            $firstUseBrokerId = "KITE-FIRST-USE-{$suffix}";
+            foreach ([$firstUseBrokerId, $firstUseBrokerId] as $brokerId) {
+                $user = User::factory()->create();
+                $users[] = $user;
+                $connections[] = BrokerConnection::query()->create([
+                    'user_id' => $user->id,
+                    'provider' => BrokerConnection::PROVIDER_KITE,
+                    'broker_user_id' => $brokerId,
+                ]);
+            }
+            self::assertDatabaseMissing('stox_kite_reservation_accounts', ['broker_account_id' => $firstUseBrokerId]);
+            $firstUseWorkers = [
+                $this->startWorker($directory, 2, $connections[3]->id, 'first-use-0', $directory, '60', '100'),
+                $this->startWorker($directory, 3, $connections[4]->id, 'first-use-1', $directory, '60', '100'),
+            ];
+            $this->awaitFiles($directory, ['ready-2', 'ready-3']);
+            file_put_contents($directory.'/go-first-use', 'go');
+            foreach ($firstUseWorkers as $worker) {
+                $this->finishWorker($worker, 15);
+            }
+            $firstUseOutcomes = [trim((string) file_get_contents($directory.'/result-2')), trim((string) file_get_contents($directory.'/result-3'))];
+            self::assertSame(1, count(array_filter($firstUseOutcomes, fn (string $outcome): bool => $outcome === 'accepted')));
+            self::assertSame(1, count(array_filter($firstUseOutcomes, fn (string $outcome): bool => $outcome === 'capacity_rejected')));
+            $firstUseAccount = $this->ensureReservationAccount($firstUseBrokerId);
+            $accountRows[] = $firstUseAccount;
+            self::assertSame(1, KiteOpenOrderReservation::query()->where('reservation_account_id', $firstUseAccount->id)->count());
         } finally {
-            foreach ($workers ?? [] as $worker) {
+            foreach ([...($workers ?? []), ...($firstUseWorkers ?? [])] as $worker) {
                 if ($worker->isRunning()) {
                     $worker->stop(1);
                 }
             }
-            if ($accountRows !== []) {
-                KiteOpenOrderReservation::query()->whereIn('reservation_account_id', array_map(fn ($row) => $row->id, $accountRows))->delete();
-                \Illuminate\Support\Facades\DB::table('stox_kite_reservation_accounts')->whereIn('id', array_map(fn ($row) => $row->id, $accountRows))->delete();
+            $accountIds = array_map(fn ($row) => $row->id, $accountRows);
+            if ($firstUseBrokerId !== null) {
+                $firstUseAccountId = \Illuminate\Support\Facades\DB::table('stox_kite_reservation_accounts')->where('broker_account_id', $firstUseBrokerId)->value('id');
+                if ($firstUseAccountId !== null) {
+                    $accountIds[] = $firstUseAccountId;
+                }
+            }
+            if ($accountIds !== []) {
+                KiteOpenOrderReservation::query()->whereIn('reservation_account_id', $accountIds)->delete();
+                \Illuminate\Support\Facades\DB::table('stox_kite_reservation_accounts')->whereIn('id', $accountIds)->delete();
             }
             foreach ($connections as $connection) {
                 $connection->delete();
@@ -100,10 +137,10 @@ class KiteOpenOrderReservationConcurrencyTest extends TestCase
         $index = (int) getenv('KITE_RESERVATION_INDEX');
         $connection = BrokerConnection::query()->findOrFail((int) getenv('KITE_RESERVATION_CONNECTION'));
         file_put_contents($dir.'/ready-'.$index, 'ready');
-        $this->awaitFiles($dir, ['go']);
+        $this->awaitFiles($dir, [$index < 2 ? 'go' : 'go-first-use']);
         \Illuminate\Support\Facades\DB::statement('SET SESSION innodb_lock_wait_timeout = 5');
         try {
-            (new KiteOpenOrderReservationLedger)->reserve($connection, (string) getenv('KITE_RESERVATION_KEY'), '30', '100');
+            (new KiteOpenOrderReservationLedger)->reserve($connection, (string) getenv('KITE_RESERVATION_KEY'), (string) getenv('KITE_RESERVATION_AMOUNT'), (string) getenv('KITE_RESERVATION_CEILING'));
             $result = 'accepted';
         } catch (ValidationException $exception) {
             $result = str_contains($exception->getMessage(), 'account_reservation_capacity_exceeded') ? 'capacity_rejected' : 'unexpected_rejection';
@@ -125,7 +162,7 @@ class KiteOpenOrderReservationConcurrencyTest extends TestCase
         self::assertEmpty(config('database.connections.mysql.unix_socket'), 'Do not use a host database socket.');
     }
 
-    private function startWorker(string $directory, int $index, int $connectionId, string $key, string $barrier): Process
+    private function startWorker(string $directory, int $index, int $connectionId, string $key, string $barrier, string $amount = '30', string $ceiling = '100'): Process
     {
         $process = new Process([
             PHP_BINARY, 'vendor/bin/phpunit', '--no-coverage', '--filter', 'test_concurrent_worker_entrypoint',
@@ -137,6 +174,8 @@ class KiteOpenOrderReservationConcurrencyTest extends TestCase
             'KITE_RESERVATION_INDEX' => (string) $index,
             'KITE_RESERVATION_CONNECTION' => (string) $connectionId,
             'KITE_RESERVATION_KEY' => $key,
+            'KITE_RESERVATION_AMOUNT' => $amount,
+            'KITE_RESERVATION_CEILING' => $ceiling,
         ] + array_filter(getenv(), 'is_string'));
         $process->start();
         return $process;
@@ -163,9 +202,9 @@ class KiteOpenOrderReservationConcurrencyTest extends TestCase
 
     private function ensureReservationAccount(string $brokerId): object
     {
-        \Illuminate\Support\Facades\DB::table('stox_kite_reservation_accounts')->insertOrIgnore([
+        \Illuminate\Support\Facades\DB::table('stox_kite_reservation_accounts')->upsert([[
             'broker_account_id' => $brokerId, 'created_at' => now(), 'updated_at' => now(),
-        ]);
+        ]], ['broker_account_id'], ['updated_at']);
         return \Illuminate\Support\Facades\DB::table('stox_kite_reservation_accounts')->where('broker_account_id', $brokerId)->first();
     }
 }
