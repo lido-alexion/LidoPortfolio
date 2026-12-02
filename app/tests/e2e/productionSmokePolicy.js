@@ -27,11 +27,15 @@ export function allowLoginTransitionRequest(method, url, baseUrl, body, { login 
 /** Claim the login transition once, so concurrent or retried writes stay blocked. */
 export function createLoginTransitionGate(baseUrl) {
     let claimed = false;
-    return (method, url, body, { login = false } = {}) => {
+    const claim = (method, url, body, { login = false } = {}) => {
         if (claimed || !allowLoginTransitionRequest(method, url, baseUrl, body, { login })) return false;
         claimed = true;
         return true;
     };
+    // Diagnostics may report whether a valid request was blocked as a repeat;
+    // this state never grants permission to continue a request.
+    claim.hasClaimed = () => claimed;
+    return claim;
 }
 
 
@@ -43,6 +47,19 @@ export function neutralizeProductionSmokeRequest(method, url, baseUrl, body) {
         const data = JSON.parse(body);
         return data !== null && typeof data === 'object' && !Array.isArray(data)
             && Object.keys(data).length === 1 && data.action === 'record_welcome_shown';
+    } catch {
+        return false;
+    }
+}
+
+/** Keep the native-login smoke from starting Google's independent guest challenge bootstrap. */
+export function neutralizeGoogleBootstrapConfig(method, url, baseUrl) {
+    if (method !== 'GET') return false;
+    try {
+        const target = new URL(url);
+        const base = new URL(baseUrl);
+        return target.origin === base.origin && target.pathname === '/api/auth/google/config'
+            && !target.search && !target.hash;
     } catch {
         return false;
     }
@@ -93,10 +110,19 @@ export function transientWelcomeSkipPayload(currentState) {
 
 
 // Diagnostics are fixed categories, never URLs, query strings, headers or bodies.
-const BLOCK_REASONS = ['cross_origin', 'guided_tour_write', 'late_login_write', 'other_write'];
-export function productionSmokeBlockReason(method, url, baseUrl) {
+const BLOCK_REASONS = ['cross_origin', 'google_challenge_write', 'guided_tour_write', 'late_login_write', 'login_transition_out_of_scope', 'login_transition_repeat', 'other_write'];
+export function productionSmokeBlockReason(method, url, baseUrl, {
+    loginTransitionEligible = false,
+    loginTransitionClaimed = false,
+    body = null,
+} = {}) {
     const target = new URL(url);
     if (target.origin !== new URL(baseUrl).origin) return 'cross_origin';
+    if (allowLoginTransitionRequest(method, url, baseUrl, body, { login: true })) {
+        if (loginTransitionEligible && loginTransitionClaimed) return 'login_transition_repeat';
+        if (!loginTransitionEligible) return 'login_transition_out_of_scope';
+    }
+    if (method === 'POST' && target.pathname === '/api/auth/google/challenge') return 'google_challenge_write';
     if (method === 'PUT' && target.pathname === '/api/guided-tour') return 'guided_tour_write';
     if (method === 'POST' && target.pathname === '/api/auth/login') return 'late_login_write';
     return 'other_write';
