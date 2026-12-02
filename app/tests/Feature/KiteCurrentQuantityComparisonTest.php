@@ -24,7 +24,7 @@ class KiteCurrentQuantityComparisonTest extends TestCase
         Http::preventStrayRequests();
     }
 
-    private function fixture(bool $position = false, string $accountIdentity = 'AB1234', int $brokerQuantity = 2, int $usedQuantity = 0, ?array $brokerRow = null, bool $emptyBrokerHoldings = false, bool $providerError = false): array
+    private function fixture(bool $position = false, string $accountIdentity = 'AB1234', int $brokerQuantity = 2, int $usedQuantity = 0, ?array $brokerRow = null, bool $emptyBrokerHoldings = false, bool $providerError = false, ?array $brokerRows = null): array
     {
         $user = User::factory()->create();
         $profile = PortfolioProfile::query()->create(['user_id' => $user->id, 'name' => 'Synthetic live', 'portfolio_type' => 'live']);
@@ -34,16 +34,16 @@ class KiteCurrentQuantityComparisonTest extends TestCase
         $connection = new BrokerConnection(['user_id' => $user->id, 'provider' => 'kite', 'broker_user_id' => 'AB1234',
             'connected_at' => now(), 'expires_at' => now()->addHour()]);
         $connection->access_token = 'synthetic-token-never-print'; $connection->save();
-        Http::fake(function ($request) use ($position, $accountIdentity, $brokerQuantity, $usedQuantity, $brokerRow, $emptyBrokerHoldings, $providerError) {
+        Http::fake(function ($request) use ($position, $accountIdentity, $brokerQuantity, $usedQuantity, $brokerRow, $emptyBrokerHoldings, $providerError, $brokerRows) {
             if ($providerError) {
                 return Http::response(['status' => 'error', 'message' => 'provider-secret-error-payload'], 401);
             }
             return match (parse_url($request->url(), PHP_URL_PATH)) {
                 '/user/profile' => Http::response(['status' => 'success', 'data' => ['user_id' => $accountIdentity]]),
-                '/portfolio/holdings' => Http::response(['status' => 'success', 'data' => $emptyBrokerHoldings ? [] : [$brokerRow ?? [
+                '/portfolio/holdings' => Http::response(['status' => 'success', 'data' => $emptyBrokerHoldings ? [] : ($brokerRows ?? [$brokerRow ?? [
                     'instrument_token' => 123, 'exchange' => 'NSE', 'tradingsymbol' => 'SYNTH', 'quantity' => $brokerQuantity,
                     'isin' => 'US0378331005', 'average_price' => 10, 't1_quantity' => 0, 'used_quantity' => $usedQuantity,
-                ]]]),
+                ]])]),
                 default => Http::response(['status' => 'success', 'data' => [
                     'net' => $position ? [['instrument_token' => 123, 'exchange' => 'NSE', 'tradingsymbol' => 'SYNTH', 'product' => 'CNC', 'quantity' => 1]] : [],
                     'day' => [],
@@ -374,6 +374,47 @@ class KiteCurrentQuantityComparisonTest extends TestCase
         [$user, $profile] = $this->fixture(brokerQuantity: 0);
         $this->assertSame(1, $this->invokeCommand($user, $profile));
         $this->assertArrayNotHasKey('counts', json_decode(Artisan::output(), true));
+    }
+
+    public function test_duplicate_broker_isin_rows_fail_closed_instead_of_double_counting(): void
+    {
+        $row = ['instrument_token' => 123, 'exchange' => 'NSE', 'tradingsymbol' => 'SYNTH', 'quantity' => 2,
+            'isin' => 'US0378331005', 'average_price' => 10, 't1_quantity' => 0, 'used_quantity' => 0];
+        [$user, $profile] = $this->fixture(brokerRows: [$row, [...$row, 'instrument_token' => 456, 'quantity' => 2]]);
+        $this->assertSame(1, $this->invokeCommand($user, $profile));
+        $report = json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame('broker_validation', $report['stage']);
+        $this->assertSame('identity_ambiguous', $report['reason_code']);
+        $this->assertArrayNotHasKey('counts', $report);
+    }
+
+    public function test_same_venue_duplicate_with_conflicting_quantity_fails_closed(): void
+    {
+        $row = ['instrument_token' => 123, 'exchange' => 'NSE', 'tradingsymbol' => 'SYNTH', 'quantity' => 2,
+            'isin' => 'US0378331005', 'average_price' => 10, 't1_quantity' => 0, 'used_quantity' => 0];
+        [$user, $profile] = $this->fixture(brokerRows: [$row, [...$row, 'instrument_token' => 456, 'quantity' => 3]]);
+        $this->assertSame(1, $this->invokeCommand($user, $profile));
+        $report = json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame('identity_ambiguous', $report['reason_code']);
+        $this->assertArrayNotHasKey('counts', $report);
+    }
+
+    public function test_dual_venue_duplicate_isin_fails_closed_even_with_alternate_mapping(): void
+    {
+        $nse = ['instrument_token' => 123, 'exchange' => 'NSE', 'tradingsymbol' => 'SYNTH', 'quantity' => 2,
+            'isin' => 'US0378331005', 'average_price' => 10, 't1_quantity' => 0, 'used_quantity' => 0];
+        $row = ['instrument_token' => 789, 'exchange' => 'BSE', 'tradingsymbol' => 'SYNTHB', 'quantity' => 2,
+            'isin' => 'US0378331005', 'average_price' => 10, 't1_quantity' => 0, 'used_quantity' => 0];
+        [$user, $profile] = $this->fixture(brokerRows: [$nse, $row]);
+        $stock = Stock::query()->where('isin', 'US0378331005')->firstOrFail();
+        $stock->is_dual_listed = true;
+        $stock->save();
+        BrokerInstrument::query()->create(['provider' => 'kite', 'stock_id' => $stock->id, 'exchange' => 'BSE',
+            'trading_symbol' => 'SYNTHB', 'is_active' => true]);
+        $this->assertSame(1, $this->invokeCommand($user, $profile));
+        $report = json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame('identity_ambiguous', $report['reason_code']);
+        $this->assertArrayNotHasKey('counts', $report);
     }
 
     public function test_unsupported_broker_exchange_is_rejected(): void
