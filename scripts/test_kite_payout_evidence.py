@@ -1,4 +1,9 @@
+import json
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
 from kite_payout_evidence import compare
 
@@ -33,7 +38,7 @@ class KitePayoutEvidenceTest(unittest.TestCase):
                 self.assertTrue(any(issue.startswith("invalid_snapshot_timestamp:") for issue in result["issues"]))
 
     def test_capture_before_trading_date_fails_closed(self):
-        result = compare(self.statement, [dict(self.snapshots[0], captured_at="2026-11-23T23:59:00-05:00")])
+        result = compare(self.statement, [dict(self.snapshots[0], captured_at="2026-11-24T00:15:00+14:00")])
         self.assertIn("snapshot_timestamp_before_trading_date:2026-11-24", result["issues"])
         self.assertFalse(result["comparison_pass"])
 
@@ -49,6 +54,26 @@ class KitePayoutEvidenceTest(unittest.TestCase):
                 result = compare([dict(self.statement[0], amount=value)], self.snapshots)
                 self.assertIn("invalid_statement_amount", result["issues"])
                 self.assertFalse(result["comparison_pass"])
+
+    def test_nonzero_subprecision_amount_is_rejected(self):
+        for value in ("0.00001", "-0.00001"):
+            with self.subTest(value=value):
+                result = compare([dict(self.statement[0], amount=value)], self.snapshots)
+                self.assertIn("invalid_statement_amount", result["issues"])
+                self.assertFalse(result["comparison_pass"])
+
+    def test_trading_date_uses_kolkata_timezone(self):
+        before_in_kolkata = "2026-11-24T00:15:00+14:00"
+        result = compare(self.statement, [dict(self.snapshots[0], captured_at=before_in_kolkata)])
+        self.assertIn("snapshot_timestamp_before_trading_date:2026-11-24", result["issues"])
+        self.assertFalse(result["comparison_pass"])
+
+    def test_extreme_aggregate_is_reported_as_invalid(self):
+        rows = [dict(self.statement[0], amount="-999999999999999999999999.0000", reference=f"huge-{index}")
+                for index in range(11)]
+        result = compare(rows, self.snapshots)
+        self.assertIn("invalid_statement_aggregate:2026-11-24", result["issues"])
+        self.assertFalse(result["comparison_pass"])
 
     def test_missing_and_duplicate_source_identifiers_fail_closed(self):
         missing = compare([dict(self.statement[0], reference="")], [dict(self.snapshots[0], capture_id="")])
@@ -70,7 +95,31 @@ class KitePayoutEvidenceTest(unittest.TestCase):
         result = compare(self.statement + [reversal], self.snapshots)
         self.assertEqual("25.5000", result["comparisons"][0]["statement_net_payout"])
         self.assertFalse(result["comparisons"][0]["match"])
+        self.assertFalse(result["comparisons"][0]["comparable"])
+        self.assertIn("reversal_net_not_comparable_to_gross_payout:2026-11-24", result["issues"])
         self.assertIn("payout field semantics", result["claim_limit"])
+
+    def test_reversal_arithmetic_cannot_claim_gross_match(self):
+        reversal = dict(self.statement[0], type="payout_reversal", amount="100", reference="row-2")
+        snapshot = dict(self.snapshots[0], payout="25.5000")
+        result = compare(self.statement + [reversal], [snapshot])
+        comparison = result["comparisons"][0]
+        self.assertEqual("25.5000", comparison["statement_net_payout"])
+        self.assertEqual("25.5000", comparison["snapshot_gross_payout"])
+        self.assertIsNone(comparison["match"])
+        self.assertFalse(comparison["comparable"])
+        self.assertFalse(result["comparison_pass"])
+
+    def test_cli_exits_nonzero_when_comparison_fails(self):
+        with tempfile.TemporaryDirectory() as directory:
+            statement_path = Path(directory) / "statement.json"
+            snapshots_path = Path(directory) / "snapshots.json"
+            statement_path.write_text(json.dumps(self.statement), encoding="utf-8")
+            snapshots_path.write_text(json.dumps([dict(self.snapshots[0], payout="999")]), encoding="utf-8")
+            result = subprocess.run([sys.executable, str(Path(__file__).with_name("kite_payout_evidence.py")),
+                                     str(statement_path), str(snapshots_path)], capture_output=True, text=True)
+            self.assertEqual(1, result.returncode)
+            self.assertFalse(json.loads(result.stdout)["comparison_pass"])
 
     def test_invalid_shapes_empty_and_incomplete_rows_fail_closed(self):
         self.assertIn("empty_or_incomplete_input", compare([], self.snapshots)["issues"])

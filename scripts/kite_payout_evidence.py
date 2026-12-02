@@ -12,6 +12,10 @@ from collections import defaultdict
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN
 from pathlib import Path
+from zoneinfo import ZoneInfo
+
+
+TRADING_TZ = ZoneInfo("Asia/Kolkata")
 
 
 def amount(value):
@@ -22,7 +26,10 @@ def amount(value):
             raise ValueError
         if result != 0 and result.adjusted() > 24:
             raise ValueError
-        return result.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+        rounded = result.quantize(Decimal("0.0001"), rounding=ROUND_HALF_EVEN)
+        if result != 0 and rounded == 0:
+            raise ValueError
+        return rounded
     except (InvalidOperation, ValueError, TypeError, OverflowError):
         raise ValueError("amount must be a finite nonnegative decimal") from None
 
@@ -73,6 +80,7 @@ def compare(statement, snapshots):
         issues.add("account_mismatch_or_missing")
 
     by_date = defaultdict(lambda: Decimal("0.0000"))
+    reversal_dates = set()
     statement_dates = set()
     statement_refs = []
     for row in statement:
@@ -109,7 +117,14 @@ def compare(statement, snapshots):
             continue
         # This is only arithmetic over owner-mapped statement rows. It makes no
         # claim about broker payout-field timing or reversal semantics.
-        by_date[day.isoformat()] += value if kind == "payout" else -value
+        try:
+            by_date[day.isoformat()] += value if kind == "payout" else -value
+            if by_date[day.isoformat()] != 0 and by_date[day.isoformat()].adjusted() > 24:
+                issues.add("invalid_statement_aggregate:" + day.isoformat())
+        except (InvalidOperation, OverflowError):
+            issues.add("invalid_statement_aggregate:" + day.isoformat())
+        if kind == "payout_reversal":
+            reversal_dates.add(day.isoformat())
     if len(statement_refs) != len(set(statement_refs)):
         issues.add("duplicate_statement_reference")
 
@@ -128,7 +143,7 @@ def compare(statement, snapshots):
             continue
         try:
             captured_at = valid_timestamp(row.get("captured_at"))
-            if captured_at.date() < day:
+            if captured_at.astimezone(TRADING_TZ).date() < day:
                 issues.add("snapshot_timestamp_before_trading_date:" + day.isoformat())
         except ValueError:
             captured_at = None
@@ -164,16 +179,20 @@ def compare(statement, snapshots):
         if payout is None:
             continue
         statement_net = by_date[day]
+        has_reversal = day in reversal_dates
+        if has_reversal:
+            issues.add("reversal_net_not_comparable_to_gross_payout:" + day)
         results.append({"date": day, "statement_net_payout": str(statement_net),
                         "snapshot_gross_payout": str(payout),
-                        "match": statement_net == payout})
+                        "comparable": not has_reversal,
+                        "match": None if has_reversal else statement_net == payout})
 
     if not overlap:
         issues.add("no_overlapping_dates")
     canonical = json.dumps({"statement": statement, "snapshots": snapshots}, sort_keys=True,
                            separators=(",", ":"), ensure_ascii=False)
     status = "comparison_only"
-    comparison_pass = not issues and bool(results) and all(row["match"] for row in results)
+    comparison_pass = not issues and bool(results) and all(row["match"] is True for row in results)
     return {"evidence_key": hashlib.sha256(canonical.encode()).hexdigest(),
             "status": status,
             "account_match": len(account_ids) == 1 and "account_mismatch_or_missing" not in issues,
@@ -193,7 +212,9 @@ def main():
         snapshots = json.loads(args.snapshots.read_text(encoding="utf-8"))
         if not isinstance(statement, list) or not isinstance(snapshots, list):
             raise ValueError("both files must contain JSON arrays")
-        print(json.dumps(compare(statement, snapshots), indent=2, sort_keys=True))
+        report = compare(statement, snapshots)
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report["comparison_pass"] else 1
     except (OSError, json.JSONDecodeError, ValueError) as error:
         print(json.dumps({"status": "comparison_only", "supported": False, "error": str(error)}), file=sys.stderr)
         return 2
