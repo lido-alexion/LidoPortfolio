@@ -137,6 +137,33 @@ it('gates unlink on a nonempty password and displays a green linked check', asyn
     expect(screen.queryByRole('status')).not.toBeInTheDocument();
 });
 
+it('invalidates an in-flight password verification when the displayed password changes', async () => {
+    let resolveVerification;
+    api.post.mockImplementation(path => path.endsWith('/verify')
+        ? new Promise(resolve => { resolveVerification = resolve; })
+        : Promise.resolve({ data: { challenge_id: 'unexpected', client_id: 'client', nonce: 'nonce' } }));
+    render(<GoogleIdentitySettings />);
+    fireEvent.click(await screen.findByRole('button', { name: 'Link with Google' }));
+    const field = screen.getByLabelText('Confirm your StoX password');
+    fireEvent.change(field, { target: { value: 'valid-old-password' } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+    await waitFor(() => expect(resolveVerification).toBeDefined());
+    fireEvent.change(field, { target: { value: 'new-wrong-password' } });
+    expect(screen.getByRole('button', { name: 'Verify' })).toBeDisabled();
+    resolveVerification({ data: { authorization: 'z'.repeat(64) } });
+    await waitFor(() => expect(api.delete).toHaveBeenCalledWith('/auth/google/link/authorization', {
+        data: { link_authorization: 'z'.repeat(64) }, skipErrorToast: true,
+    }));
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Verify' })).toBeEnabled());
+    expect(screen.getByLabelText('Confirm your StoX password')).toHaveValue('new-wrong-password');
+    expect(screen.queryByText('Password verified. Continue with Google to finish linking.')).not.toBeInTheDocument();
+    expect(api.post).not.toHaveBeenCalledWith('/auth/google/challenge', expect.anything(), expect.anything());
+    api.post.mockRejectedValueOnce({ response: { status: 422, data: { message: 'Password does not match the current account.' } } });
+    fireEvent.click(screen.getByRole('button', { name: 'Verify' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Password does not match');
+    expect(api.post).not.toHaveBeenCalledWith('/auth/google/challenge', expect.anything(), expect.anything());
+});
+
 it('keeps retryable provider failures on the single GIS control with a fresh challenge', async () => {
     let callback;
     window.google = { accounts: { id: { initialize: options => { callback = options.callback; }, renderButton: el => { el.textContent = 'Google provider'; } } } };

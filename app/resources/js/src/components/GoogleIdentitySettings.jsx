@@ -5,6 +5,7 @@ import { ensureCsrfCookie } from '../auth/csrf';
 export default function GoogleIdentitySettings() {
     const button = useRef(null);
     const attempt = useRef(0);
+    const verificationInFlight = useRef(false);
     const authorization = useRef('');
     const challenge = useRef('');
     const [password, setPassword] = useState('');
@@ -14,6 +15,7 @@ export default function GoogleIdentitySettings() {
     const [message, setMessage] = useState('');
     const [passwordError, setPasswordError] = useState('');
     const [busy, setBusy] = useState(false);
+    const [verificationPending, setVerificationPending] = useState(false);
     const reload = async () => setIdentity((await api.get('/auth/google/identity')).data);
     const clearSecrets = () => { authorization.current = ''; challenge.current = ''; setPassword(''); };
 
@@ -28,10 +30,14 @@ export default function GoogleIdentitySettings() {
     }, [mode]);
 
     const startVerification = async () => {
+        if (verificationInFlight.current || password.length < 8) return;
+        verificationInFlight.current = true;
+        setVerificationPending(true);
         const id = ++attempt.current;
         setBusy(true); setMessage(''); setPasswordError('');
         try {
             await ensureCsrfCookie({ force: true });
+            if (id !== attempt.current) return;
             const { data } = await api.post('/auth/google/link/verify', { password }, { skipErrorToast: true });
             if (id !== attempt.current) {
                 await ensureCsrfCookie({ force: true }).catch(() => {});
@@ -43,7 +49,11 @@ export default function GoogleIdentitySettings() {
         } catch (error) {
             if (id !== attempt.current) return;
             setPasswordError(error?.response?.data?.errors?.password?.[0] || error?.response?.data?.message || 'Password verification failed.');
-        } finally { if (id === attempt.current) setBusy(false); }
+        } finally {
+            verificationInFlight.current = false;
+            setVerificationPending(false);
+            if (id === attempt.current) setBusy(false);
+        }
     };
 
     const loadGoogle = async () => {
@@ -142,6 +152,7 @@ export default function GoogleIdentitySettings() {
 
     if (!enabled) return null;
     const needsPassword = mode === 'verify' || identity.linked;
+    const passwordActionBusy = busy || verificationPending;
     const verifyDisabledReason = password.length >= 8 ? '' : 'Enter at least 8 characters to enable Verify.';
     const unlinkDisabledReason = password.length >= 8 ? '' : 'Enter at least 8 characters to enable Unlink Google.';
 
@@ -155,12 +166,12 @@ export default function GoogleIdentitySettings() {
                 {passwordError && <p id="google-link-password-error" className="small text-danger mb-0" role="alert">{passwordError}</p>}
                 <div className="d-flex flex-wrap gap-2 align-items-center">
                     <div className="input-group input-group-sm google-identity-password-action">
-                        <input id="google-link-password" className={`form-control${passwordError ? ' is-invalid' : ''}`} aria-label="Confirm your StoX password" type="password" autoComplete="current-password" value={password} aria-invalid={passwordError ? 'true' : 'false'} aria-describedby={passwordError ? 'google-link-password-error' : undefined} onChange={event => { setPassword(event.target.value); setPasswordError(''); }} />
-                        <span className="google-identity-action-tooltip" tabIndex={busy || password.length < 8 ? 0 : -1} aria-describedby={busy || password.length < 8 ? 'google-identity-action-tooltip-text' : undefined}>
+                        <input id="google-link-password" className={`form-control${passwordError ? ' is-invalid' : ''}`} aria-label="Confirm your StoX password" type="password" autoComplete="current-password" value={password} aria-invalid={passwordError ? 'true' : 'false'} aria-describedby={passwordError ? 'google-link-password-error' : undefined} onChange={event => { if (mode === 'verify' && verificationInFlight.current) { attempt.current += 1; setBusy(false); } setPassword(event.target.value); setPasswordError(''); }} />
+                        <span className="google-identity-action-tooltip" tabIndex={passwordActionBusy || password.length < 8 ? 0 : -1} aria-describedby={passwordActionBusy || password.length < 8 ? 'google-identity-action-tooltip-text' : undefined}>
                             {identity.linked
-                                ? <button className="btn btn-sm btn-outline-danger" type="button" disabled={busy || password.length < 8} onClick={unlink}>Unlink Google</button>
-                                : <button className="btn btn-sm btn-primary" type="button" disabled={busy || password.length < 8} onClick={startVerification}>Verify</button>}
-                            {(busy || password.length < 8) && <span id="google-identity-action-tooltip-text" className="google-identity-action-tooltip-text" role="tooltip">{busy && password.length >= 8 ? 'Please wait for the current request to finish.' : identity.linked ? unlinkDisabledReason : verifyDisabledReason}</span>}
+                                ? <button className="btn btn-sm btn-outline-danger" type="button" disabled={passwordActionBusy || password.length < 8} onClick={unlink}>Unlink Google</button>
+                                : <button className="btn btn-sm btn-primary" type="button" disabled={passwordActionBusy || password.length < 8} onClick={startVerification}>Verify</button>}
+                            {(passwordActionBusy || password.length < 8) && <span id="google-identity-action-tooltip-text" className="google-identity-action-tooltip-text" role="tooltip">{passwordActionBusy && password.length >= 8 ? 'Please wait for the current request to finish.' : identity.linked ? unlinkDisabledReason : verifyDisabledReason}</span>}
                         </span>
                     </div>
                     {!identity.linked && <span id="google-verify-reason" className="small text-muted" aria-live="polite">{verifyDisabledReason}</span>}
