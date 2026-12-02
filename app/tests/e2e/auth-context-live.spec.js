@@ -651,7 +651,7 @@ test('admin profile exposes Google linking in admin context without investor por
     await page.route('https://accounts.google.com/gsi/client', route => route.fulfill({
         status: 200,
         contentType: 'application/javascript',
-        body: `window.google={accounts:{id:{initialize(o){window.__gisCallback=o.callback},renderButton(el,options){const b=document.createElement('button');b.textContent='Synthetic Google';b.style.width=options.width+'px';b.style.height='40px';el.appendChild(b)}}}};`,
+        body: `window.google={accounts:{id:{initialize(o){window.__gisCallback=o.callback},renderButton(el,options){window.__gisRequestedWidth=options.width;const frame=document.createElement('iframe');frame.title='Synthetic Google';frame.width='240';frame.height='40';frame.style.border='0';frame.srcdoc='<!doctype html><style>html,body{margin:0}</style><button style="box-sizing:border-box;width:240px;height:40px" type="button">Synthetic Google</button>';frame.onload=()=>{frame.contentDocument.querySelector('button').onclick=()=>window.parent.__gisCallback({credential:'synthetic-google-token-418'})};el.appendChild(frame)}}}};`,
     }));
     // Select the active account through the same explicit role URL the app
     // offers, so AuthContext and API requests initialize from a real browser
@@ -721,50 +721,76 @@ test('admin profile exposes Google linking in admin context without investor por
     await expect(verify).toBeEnabled();
     await verify.click();
     await expect(page.getByLabel('Confirm your StoX password')).toHaveCount(0);
-    await page.getByRole('button', { name: 'Synthetic Google' }).waitFor();
+    await page.frameLocator('.google-identity-provider iframe').getByRole('button', { name: 'Synthetic Google' }).waitFor();
     await expect(page.getByRole('button', { name: 'Cancel Linking' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Connect with Google' })).toHaveCount(0);
     const checkProviderCancelGeometry = async () => {
         const geometry = await page.evaluate(() => {
-            const provider = document.querySelector('.google-identity-provider').getBoundingClientRect();
-            const connect = document.querySelector('.google-identity-provider button').getBoundingClientRect();
+            const providerElement = document.querySelector('.google-identity-provider');
+            const frameElement = providerElement.querySelector('iframe');
+            const provider = providerElement.getBoundingClientRect();
+            const frame = frameElement.getBoundingClientRect();
             const cancelButton = document.querySelector('button[aria-label="Cancel Linking"]');
             const cancel = cancelButton.getBoundingClientRect();
             const actions = document.querySelector('.google-identity-connect-actions').getBoundingClientRect();
             const card = document.querySelector('.google-identity-settings .card-body').getBoundingClientRect();
             const viewportWidth = document.documentElement.clientWidth;
+            const child = frameElement.contentDocument.querySelector('button').getBoundingClientRect();
+            const providerStyle = getComputedStyle(providerElement);
             return {
                 gap: cancel.left - provider.right,
-                centerDelta: Math.abs((connect.top + connect.bottom) / 2 - (cancel.top + cancel.bottom) / 2),
-                horizontalOverlap: connect.right > cancel.left,
-                withinViewport: provider.left >= 0 && cancel.right <= viewportWidth,
+                providerBottom: provider.bottom,
+                cancelTop: cancel.top,
+                sameRow: provider.top < cancel.bottom && provider.bottom > cancel.top,
+                centerDelta: Math.abs((provider.top + provider.bottom) / 2 - (cancel.top + cancel.bottom) / 2),
+                buttonCancelOverlap: frame.right > cancel.left && frame.left < cancel.right
+                    && frame.bottom > cancel.top && frame.top < cancel.bottom,
+                withinViewport: frame.left >= 0 && frame.right <= viewportWidth && cancel.left >= 0 && cancel.right <= viewportWidth,
                 noDocumentOverflow: document.documentElement.scrollWidth <= viewportWidth,
+                frameFitsProvider: frame.left >= provider.left && frame.right <= provider.right,
+                childFitsFrame: child.left >= 0 && child.right <= frame.width,
+                providerOverflow: providerStyle.overflowX,
+                requestedWidth: window.__gisRequestedWidth,
                 providerWidth: provider.width,
-                gisButtonWidth: connect.width,
+                gisFrameWidth: frame.width,
                 cancelWidth: cancel.width,
                 actionsWidth: actions.width,
                 cardBodyWidth: card.width,
             };
         });
-        expect(geometry.gap).toBeGreaterThanOrEqual(0);
-        expect(geometry.centerDelta).toBeLessThanOrEqual(2);
-        expect(geometry.horizontalOverlap).toBeFalsy();
+        if (geometry.sameRow) {
+            expect(geometry.gap).toBeGreaterThanOrEqual(0);
+            expect(geometry.centerDelta).toBeLessThanOrEqual(2);
+        } else {
+            expect(geometry.providerBottom).toBeLessThanOrEqual(geometry.cancelTop);
+        }
+        expect(geometry.buttonCancelOverlap).toBeFalsy();
         expect(geometry.withinViewport).toBeTruthy();
         expect(geometry.noDocumentOverflow).toBeTruthy();
-        expect(geometry.providerWidth).toBe(120);
-        expect(geometry.gisButtonWidth).toBe(120);
-        expect(geometry.actionsWidth).toBeGreaterThanOrEqual(geometry.providerWidth + geometry.cancelWidth);
+        expect(geometry.frameFitsProvider).toBeTruthy();
+        expect(geometry.childFitsFrame).toBeTruthy();
+        expect(geometry.providerOverflow).toBe('visible');
+        expect(geometry.requestedWidth).toBe(200);
+        expect(geometry.gisFrameWidth).toBe(240);
+        expect(geometry.providerWidth).toBeGreaterThanOrEqual(geometry.gisFrameWidth);
+        expect(geometry.actionsWidth).toBeGreaterThanOrEqual(geometry.providerWidth);
+        if (geometry.sameRow) {
+            expect(geometry.actionsWidth).toBeGreaterThanOrEqual(geometry.providerWidth + geometry.cancelWidth);
+        }
         expect(geometry.cardBodyWidth).toBeGreaterThanOrEqual(geometry.actionsWidth);
     };
     await checkProviderCancelGeometry();
     await page.setViewportSize({ width: 1440, height: 900 });
     await checkProviderCancelGeometry();
     await page.setViewportSize({ width: 390, height: 844 });
-    await page.evaluate(() => window.__gisCallback({ credential: 'synthetic-google-token-418' }));
+    await checkProviderCancelGeometry();
+    await page.setViewportSize({ width: 320, height: 760 });
+    await checkProviderCancelGeometry();
+    await page.frameLocator('.google-identity-provider iframe').getByRole('button', { name: 'Synthetic Google' }).click();
     await expect(page.getByRole('status')).toContainText('verified Google email must match');
     expect((await apiCall(page, '/api/auth/google/identity', { context: 'admin', user: admin.id })).body.linked).toBeFalsy();
     await expect(page.getByLabel('Confirm your StoX password')).toHaveCount(0);
-    await page.getByRole('button', { name: 'Synthetic Google' }).waitFor();
+    await page.frameLocator('.google-identity-provider iframe').getByRole('button', { name: 'Synthetic Google' }).waitFor();
     await page.evaluate(() => window.__gisCallback({ credential: 'synthetic-google-admin-token-418' }));
     await expect(page.getByText('Google sign-in linked to this account.')).toBeVisible();
     expect((await apiCall(page, '/api/auth/google/identity', { context: 'admin', user: admin.id })).body)
