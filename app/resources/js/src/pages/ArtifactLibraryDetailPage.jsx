@@ -21,6 +21,7 @@ function DraftEditor({ artifact, version, busy, onSaved }) {
     const [content, setContent] = useState(JSON.stringify(version.content, null, 2));
     const [documentation, setDocumentation] = useState(JSON.stringify(version.documentation || {}, null, 2));
     const [summary, setSummary] = useState(version.change_summary || '');
+    const [dependencyError, setDependencyError] = useState('');
     const initialDependencies = (version.dependencies || []).map((dependency) => ({
         kind: dependency.kind,
         ...(dependency.artifact_version_id != null ? { artifact_version_id: dependency.artifact_version_id } : {}),
@@ -37,9 +38,23 @@ function DraftEditor({ artifact, version, busy, onSaved }) {
         change_summary: summary || null,
     }), 'Draft saved as a new optimistic revision.');
 
-    const publish = () => onSaved(() => api.post(`/v1/artifact-library/versions/${version.id}/publish`, {
-        dependencies: JSON.parse(dependencies), change_summary: summary || null,
-    }), 'Artifact version published immutably.');
+    const publish = () => {
+        const reviewedPins = window.prompt('Review the exact dependency pins to publish as JSON. Cancel to leave this Draft unchanged.', dependencies);
+        if (reviewedPins === null) return;
+        let exactDependencies;
+        try {
+            exactDependencies = JSON.parse(reviewedPins);
+            if (!Array.isArray(exactDependencies)) throw new Error('Expected an array.');
+        } catch {
+            setDependencyError('Dependency pins must be a valid JSON array. The Draft remains unchanged.');
+            return;
+        }
+        setDependencyError('');
+        setDependencies(JSON.stringify(exactDependencies, null, 2));
+        return onSaved(() => api.post(`/v1/artifact-library/versions/${version.id}/publish`, {
+            dependencies: exactDependencies, change_summary: summary || null,
+        }), 'Artifact version published immutably.');
+    };
 
     return <div className="d-grid gap-2">
         <div className="alert alert-warning py-2 small mb-0">Draft only. Saving never publishes or deploys this artifact.</div>
@@ -47,6 +62,7 @@ function DraftEditor({ artifact, version, busy, onSaved }) {
         <label className="form-label small mb-0">Artifact envelope JSON<textarea className="form-control font-monospace" rows="12" value={content} onChange={(event) => setContent(event.target.value)} /></label>
         <label className="form-label small mb-0">Versioned documentation JSON<textarea className="form-control font-monospace" rows="5" value={documentation} onChange={(event) => setDocumentation(event.target.value)} /></label>
         <label className="form-label small mb-0">Exact dependency pins JSON<textarea className="form-control font-monospace" rows="5" value={dependencies} onChange={(event) => setDependencies(event.target.value)} /></label>
+        {dependencyError && <div className="alert alert-danger py-2 small mb-0" role="alert">{dependencyError}</div>}
         {hasUnavailableArtifactPin && <div className="alert alert-warning py-2 small mb-0">An inherited artifact pin is no longer accessible. Remove it from the exact pin list or restore access before publishing.</div>}
         <div className="d-flex gap-2"><button type="button" className="btn btn-sm btn-outline-primary" disabled={busy} onClick={save}>Save Draft</button><button type="button" className="btn btn-sm btn-success" disabled={busy || artifact.permission !== 'owner'} onClick={publish}>Validate and publish</button></div>
     </div>;

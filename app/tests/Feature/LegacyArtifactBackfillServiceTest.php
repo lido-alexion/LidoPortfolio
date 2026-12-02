@@ -8,10 +8,12 @@ use App\Models\ReusableArtifact;
 use App\Models\ReusableArtifactVersion;
 use App\Models\Screener;
 use App\Models\ScreenerBacktest;
+use App\Models\ScreenerVersion;
 use App\Models\TradingStrategy;
 use App\Models\TradingStrategyVersion;
 use App\Models\User;
 use App\Services\Artifacts\LegacyArtifactBackfillService;
+use App\Services\Artifacts\ScreenerArtifactRegistry;
 use App\Services\Artifacts\StrategyArtifactRegistry;
 use App\Services\Backtest\BacktestSimulationEngine;
 use App\Services\Screener\ScreenerBacktestService;
@@ -30,7 +32,11 @@ class LegacyArtifactBackfillServiceTest extends TestCase
         $owner = User::factory()->create();
         $profile = $this->defaultPortfolioFor($owner);
         $screener = $this->legacyScreener($profile->id);
+        app(ScreenerArtifactRegistry::class)->exportOne((string) $screener->id, $profile);
         $strategy = $this->legacyStrategy($profile->id, $screener);
+        $legacySnapshotMetadata = ScreenerVersion::query()->where('screener_id', $screener->id)
+            ->get()->mapWithKeys(fn (ScreenerVersion $version) => [$version->id => $version->metadata_json])->all();
+        $this->assertNotEmpty($legacySnapshotMetadata, 'Synthetic legacy export must establish the historical snapshot that backfill must preserve.');
         $service = app(LegacyArtifactBackfillService::class);
 
         $first = $service->backfill($profile);
@@ -52,6 +58,12 @@ class LegacyArtifactBackfillServiceTest extends TestCase
             ->sole();
         $this->assertTrue($strategyVersion->dependencies()->where('target_artifact_version_id', $screenerVersion->id)->exists());
         $this->assertTrue($strategyVersion->dependencies()->where('indicator_id', 'momentum_score')->where('indicator_version', '1.0.0')->exists());
+        $runtimeVersions = ScreenerVersion::query()->where('screener_id', $screener->id)->get()
+            ->filter(fn (ScreenerVersion $version) => (int) ($version->metadata_json['reusable_artifact_version_id'] ?? 0) === $screenerVersion->id);
+        $this->assertCount(1, $runtimeVersions, 'Backfill must preserve one exact runtime snapshot for the pinned Screener artifact version.');
+        foreach ($legacySnapshotMetadata as $versionId => $metadata) {
+            $this->assertSame($metadata, ScreenerVersion::query()->findOrFail($versionId)->metadata_json, 'Backfill must not retrofit historical runtime evidence.');
+        }
 
         $second = $service->backfill($profile);
         $this->assertSame(0, $second['created']);
