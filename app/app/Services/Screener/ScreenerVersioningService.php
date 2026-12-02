@@ -67,15 +67,30 @@ final class ScreenerVersioningService
                 $storedEvidenceComplete = in_array($version->scope, ScreenerCatalog::SCOPES, true)
                     && is_array($version->definition_json) && is_array($version->definition_json['root'] ?? null);
                 if ($storedEvidenceComplete && $hash === DefinitionHasher::hash($this->semanticPayload($stored))) {
-                    return $version;
+                    $versionArtifactId = (int) (($version->metadata_json ?? [])['reusable_artifact_version_id'] ?? 0);
+                    if ($versionArtifactId === (int) $selection->artifactVersion->id) {
+                        return $version;
+                    }
+                    // A legacy runtime snapshot may have identical semantics while
+                    // lacking evidence of the exact immutable artifact binding. An
+                    // explicit bind must create a new evidence row; it must never
+                    // retrofit the historical snapshot's metadata.
+                    if (! $adoptNewSemantics) {
+                        throw new DomainException(
+                            'The bound artifact and Screener semantic version disagree. Resolve the version before starting a run.',
+                            'SCREENER_RUNTIME_SEMANTICS_CONFLICT',
+                        );
+                    }
+                    $number = max($number, (int) ScreenerVersion::query()->where('screener_id', $locked->id)->max('version')) + 1;
+                } else {
+                    if (! $adoptNewSemantics) {
+                        throw new DomainException(
+                            'The bound artifact and Screener semantic version disagree. Resolve the version before starting a run.',
+                            'SCREENER_RUNTIME_SEMANTICS_CONFLICT',
+                        );
+                    }
+                    $number = max($number, (int) ScreenerVersion::query()->where('screener_id', $locked->id)->max('version')) + 1;
                 }
-                if (! $adoptNewSemantics) {
-                    throw new DomainException(
-                        'The bound artifact and Screener semantic version disagree. Resolve the version before starting a run.',
-                        'SCREENER_RUNTIME_SEMANTICS_CONFLICT',
-                    );
-                }
-                $number = max($number, (int) ScreenerVersion::query()->where('screener_id', $locked->id)->max('version')) + 1;
             } elseif ($number < (int) ScreenerVersion::query()->where('screener_id', $locked->id)->max('version')) {
                 if (! $adoptNewSemantics) {
                     throw new DomainException(

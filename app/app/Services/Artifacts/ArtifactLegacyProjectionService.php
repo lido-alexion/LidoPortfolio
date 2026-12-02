@@ -4,8 +4,10 @@ namespace App\Services\Artifacts;
 
 use App\Models\ArtifactBinding;
 use App\Models\PortfolioProfile;
+use App\Models\ReusableArtifactDependency;
 use App\Models\ReusableArtifactVersion;
 use App\Models\Screener;
+use App\Models\ScreenerVersion;
 use App\Models\TradingStrategy;
 use App\Models\TradingStrategyVersion;
 use App\Models\Watchlist;
@@ -57,6 +59,35 @@ final class ArtifactLegacyProjectionService
         array $definition,
         array $settings,
     ): void {
+        // Track legacy-only references outside the definition. Definition JSON
+        // is supplied artifact content and cannot establish an internal trust marker.
+        $legacyEligibility = [];
+        foreach (($definition['eligibility_sources'] ?? []) as $source) {
+            if (is_array($source)) {
+                $legacyEligibility[] = trim((string) ($source['screener_slug'] ?? '')) === ''
+                    && trim((string) ($source['screener_factory_key'] ?? $source['factory_key'] ?? '')) === ''
+                    && (int) ($source['screener_id'] ?? 0) > 0;
+            }
+        }
+        $legacyExit = false;
+        foreach (($definition['exit_strategy']['rules'] ?? []) as $rule) {
+            if (is_array($rule) && ($rule['key'] ?? '') === 'screener_exit') {
+                $legacyExit = (bool) ($rule['enabled'] ?? false)
+                    && trim((string) ($rule['screener_slug'] ?? '')) === ''
+                    && trim((string) ($rule['screener_factory_key'] ?? $rule['factory_key'] ?? '')) === ''
+                    && (int) ($rule['screener_id'] ?? 0) > 0;
+            }
+        }
+        foreach (($definition['eligibility_sources'] ?? []) as $index => $source) {
+            if (is_array($source)) {
+                unset($definition['eligibility_sources'][$index]['__legacy_unpinned_projection']);
+            }
+        }
+        foreach (($definition['exit_strategy']['rules'] ?? []) as $index => $rule) {
+            if (is_array($rule)) {
+                unset($definition['exit_strategy']['rules'][$index]['__legacy_unpinned_projection']);
+            }
+        }
         $strategy = TradingStrategy::query()
             ->where('profile_id', $profile->id)
             ->where('reusable_artifact_id', $binding->artifact_id)
@@ -64,12 +95,28 @@ final class ArtifactLegacyProjectionService
         if ($binding->status === ArtifactBinding::STATUS_ENABLED) {
             $sources = is_array($definition['eligibility_sources'] ?? null) ? $definition['eligibility_sources'] : [];
             if ($sources !== []) {
+                foreach ($sources as $source) {
+                    if (! is_array($source) || (int) ($source['screener_id'] ?? 0) < 1) {
+                        continue;
+                    }
+                    $slug = trim((string) ($source['screener_slug'] ?? ''));
+                    $factoryKey = trim((string) ($source['screener_factory_key'] ?? $source['factory_key'] ?? ''));
+                    if ($slug === '' && $factoryKey === '') {
+                        continue;
+                    }
+                    $referenced = Screener::query()->where('profile_id', $profile->id)->find((int) $source['screener_id']);
+                    if (! $referenced
+                        || ($slug !== '' && $slug !== (string) $referenced->slug)
+                        || ($factoryKey !== '' && $factoryKey !== (string) $referenced->factory_key)) {
+                        throw new InvalidArgumentException('Strategy Screener reference contains conflicting local and portable identities.');
+                    }
+                }
                 $definition['eligibility_sources'] = $this->strategySupport->resolveEligibilitySources($profile, $sources);
             }
             $definition = $this->strategyConfiguration->normalizeConfig($definition);
             $this->strategyConfiguration->validateConfig($definition);
         }
-
+        $definition = $this->pinStrategyScreenersToDependencies($profile, $version, $definition, $legacyEligibility, $legacyExit);
         if (! $strategy) {
             $strategy = TradingStrategy::query()->create([
                 'profile_id' => $profile->id,
@@ -123,6 +170,114 @@ final class ArtifactLegacyProjectionService
             $legacyVersion,
             is_array($definition['eligibility_sources'] ?? null) ? $definition['eligibility_sources'] : [],
         );
+    }
+
+    /**
+     * Resolve portable Strategy Screener references through their exact published
+     * dependency pins. A local Screener's current version is not an identity
+     * substitute for the dependency selected by the Strategy artifact.
+     *
+     * @param array<string,mixed> $definition
+     * @return array<string,mixed>
+     */
+    private function pinStrategyScreenersToDependencies(
+        PortfolioProfile $profile,
+        ReusableArtifactVersion $strategyVersion,
+        array $definition,
+        array $legacyEligibility,
+        bool $legacyExit,
+    ): array {
+        $sources = is_array($definition['eligibility_sources'] ?? null) ? $definition['eligibility_sources'] : [];
+        foreach (($definition['exit_strategy']['rules'] ?? []) as $rule) {
+            if (is_array($rule) && ($rule['key'] ?? '') === 'screener_exit' && ($rule['enabled'] ?? false)) {
+                $sources[] = $rule;
+            }
+        }
+        if ($sources === []) {
+            return $definition;
+        }
+
+        $dependencies = ReusableArtifactDependency::query()
+            ->where('source_version_id', $strategyVersion->id)
+            ->where('kind', 'uses_screener')
+            ->whereNotNull('target_artifact_version_id')
+            ->with('targetVersion.artifact')
+            ->get();
+        $pinSource = function (array $source, bool $legacyOnly) use ($profile, $dependencies): array {
+            $slug = trim((string) ($source['screener_slug'] ?? ''));
+            $factoryKey = trim((string) ($source['screener_factory_key'] ?? $source['factory_key'] ?? ''));
+            // Preserve the explicit-revision adoption path for pre-artifact
+            // definitions that contain only a Portfolio-local legacy ID.
+            if ($legacyOnly) {
+                return $source;
+            }
+            $legacyId = (int) ($source['screener_id'] ?? 0);
+            $localReference = $legacyId > 0
+                ? Screener::query()->where('profile_id', $profile->id)->find($legacyId)
+                : null;
+            if ($legacyId > 0 && ! $localReference) {
+                throw new InvalidArgumentException('Strategy Screener reference contains an unknown Portfolio-local Screener identity.');
+            }
+            $matches = $dependencies->filter(function (ReusableArtifactDependency $dependency) use ($slug, $factoryKey, $localReference): bool {
+                $target = $dependency->targetVersion;
+                $artifact = $target?->artifact;
+                $metadata = is_array($target?->content_json['metadata'] ?? null) ? $target->content_json['metadata'] : [];
+                if ($artifact?->artifact_type !== ArtifactType::SCREENER) {
+                    return false;
+                }
+                $slugMatches = $slug !== '' && $slug === (string) $artifact->slug;
+                $factoryMatches = $factoryKey !== '' && $factoryKey === (string) ($metadata['factory_key'] ?? '');
+                // Supplied identity fields must all agree; they are not fallbacks
+                // once another identity field has selected a different artifact.
+                if (($slug !== '' && ! $slugMatches) || ($factoryKey !== '' && ! $factoryMatches)) {
+                    return false;
+                }
+                return ($slug !== '' || $factoryKey !== '')
+                    && (! $localReference || (int) $localReference->reusable_artifact_id === (int) $target->artifact_id);
+            });
+            if ($matches->count() !== 1) {
+                throw new InvalidArgumentException('Strategy Screener reference must resolve to exactly one pinned Screener artifact version.');
+            }
+            $target = $matches->first()->targetVersion;
+            $local = Screener::query()->where('profile_id', $profile->id)
+                ->where('reusable_artifact_id', $target->artifact_id)->first();
+            if (! $local) {
+                throw new InvalidArgumentException('Pinned Screener artifact has no Portfolio runtime projection. Bind it before upgrading this Strategy.');
+            }
+            $runtimeVersions = ScreenerVersion::query()->where('screener_id', $local->id)->get()
+                ->filter(fn (ScreenerVersion $row) => (int) (($row->metadata_json ?? [])['reusable_artifact_version_id'] ?? 0) === (int) $target->id);
+            if ($runtimeVersions->count() !== 1) {
+                throw new InvalidArgumentException('Pinned Screener artifact version must have exactly one matching Portfolio runtime version. Rebind the exact Screener version before upgrading this Strategy.');
+            }
+            $runtimeVersion = $runtimeVersions->sole();
+            $source['screener_id'] = (int) $local->id;
+            $source['screener_version_id'] = (int) $runtimeVersion->id;
+            return $source;
+        };
+
+        if (isset($definition['eligibility_sources']) && is_array($definition['eligibility_sources'])) {
+            $sourceIndex = 0;
+            $definition['eligibility_sources'] = array_map(
+                function ($source) use (&$sourceIndex, $legacyEligibility, $pinSource) {
+                    $legacyOnly = $legacyEligibility[$sourceIndex] ?? false;
+                    if (! is_array($source)) {
+                        return $source;
+                    }
+                    $sourceIndex++;
+                    return $pinSource($source, $legacyOnly);
+                },
+                $definition['eligibility_sources'],
+            );
+        }
+        if (isset($definition['exit_strategy']['rules']) && is_array($definition['exit_strategy']['rules'])) {
+            foreach ($definition['exit_strategy']['rules'] as $index => $rule) {
+                if (is_array($rule) && ($rule['key'] ?? '') === 'screener_exit' && ($rule['enabled'] ?? false)) {
+                    $definition['exit_strategy']['rules'][$index] = $pinSource($rule, $legacyExit);
+                }
+            }
+        }
+
+        return $definition;
     }
 
     /** @param array<string,mixed> $content @param array<string,mixed> $definition @param array<string,mixed> $settings */

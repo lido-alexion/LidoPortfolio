@@ -66,7 +66,8 @@ class ArtifactLibraryApiTest extends TestCase
             ->assertJsonPath('data.versions.0.semver', '1.1.0')
             ->assertJsonPath('data.versions.0.documentation.usage', 'Daily quality scan')
             ->assertJsonPath('data.versions.1.dependencies.0.artifact_uuid', $dependency->artifact->artifact_uuid)
-            ->assertJsonPath('data.versions.1.dependencies.0.artifact_version', '1.0.0');
+            ->assertJsonPath('data.versions.1.dependencies.0.artifact_version', '1.0.0')
+            ->assertJsonPath('data.versions.1.dependencies.0.artifact_version_id', $dependency->id);
 
         $this->actingAs($owner)->getJson('/api/v1/artifact-library/'.$uuid.'/diff?from=1.0.0&to=1.1.0')
             ->assertOk()
@@ -74,6 +75,27 @@ class ArtifactLibraryApiTest extends TestCase
             ->assertJsonPath('data.changes.0.change', 'changed')
             ->assertJsonPath('data.changes.0.before', 50)
             ->assertJsonPath('data.changes.0.after', 60);
+    }
+
+    public function test_shared_library_detail_does_not_expose_internal_dependency_version_ids(): void
+    {
+        $owner = User::factory()->create();
+        $recipient = User::factory()->create();
+        $this->defaultPortfolioFor($owner);
+        $this->defaultPortfolioFor($recipient);
+        $dependency = $this->published($owner, 'private_dependency');
+        $strategy = app(ReusableArtifactLifecycleService::class)->publish(
+            app(ReusableArtifactLifecycleService::class)->createDraft($owner, ArtifactType::STRATEGY, 'shared_strategy', 'Shared Strategy', [
+                'schema_version' => '1.0', 'artifact_type' => 'strategy', 'slug' => 'shared_strategy', 'name' => 'Shared Strategy',
+                'metadata' => ['scope' => 'account', 'status' => 'draft', 'origin' => 'user'], 'definition' => ['scoring_model' => [['key' => 'momentum_score', 'enabled' => true, 'weight' => 100, 'parameters' => ['rsi_period' => 14]]], 'eligibility_sources' => []],
+            ]),
+            $owner,
+            [['kind' => 'uses_screener', 'artifact_version_id' => $dependency->id]],
+        );
+        app(ArtifactSharingService::class)->share($strategy, $owner, $recipient);
+
+        $response = $this->actingAs($recipient)->getJson('/api/v1/artifact-library/'.$strategy->artifact->artifact_uuid)->assertOk();
+        $this->assertArrayNotHasKey('artifact_version_id', $response->json('data.versions.0.dependencies.0'));
     }
 
     public function test_published_factory_artifacts_are_visible_as_system_library_items(): void
@@ -162,10 +184,18 @@ class ArtifactLibraryApiTest extends TestCase
         ])->assertOk();
         $published->assertJsonPath('data.versions.0.status', ReusableArtifactVersion::STATUS_PUBLISHED);
 
-        $this->actingAs($owner)->postJson('/api/v1/artifact-library/versions/'.$draftId.'/next-draft', [
+        $nextDraft = $this->actingAs($owner)->postJson('/api/v1/artifact-library/versions/'.$draftId.'/next-draft', [
             'semver' => '1.1.0',
         ])->assertCreated()
-            ->assertJsonPath('data.draft_version', '1.1.0');
+            ->assertJsonPath('data.draft_version', '1.1.0')
+            ->assertJsonPath('data.versions.0.dependencies.0.indicator_id', 'rsi')
+            ->assertJsonPath('data.versions.0.dependencies.0.indicator_version', '1.0.0');
+        $nextDraftId = $nextDraft->json('data.versions.0.id');
+        $this->actingAs($owner)->postJson('/api/v1/artifact-library/versions/'.$nextDraftId.'/publish', [
+            'change_summary' => 'Publish with carried exact pin',
+        ])->assertOk()
+            ->assertJsonPath('data.versions.0.status', ReusableArtifactVersion::STATUS_PUBLISHED)
+            ->assertJsonPath('data.versions.0.dependencies.0.indicator_version', '1.0.0');
 
         $artifact = ReusableArtifact::query()->where('slug', 'api_quality')->sole();
         $this->actingAs($owner)->postJson('/api/v1/artifact-library/'.$artifact->artifact_uuid.'/archive')

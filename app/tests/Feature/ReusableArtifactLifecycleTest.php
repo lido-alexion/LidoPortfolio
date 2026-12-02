@@ -8,6 +8,7 @@ use App\Services\Artifacts\ArtifactOrigin;
 use App\Services\Artifacts\ArtifactSharingService;
 use App\Services\Artifacts\ArtifactType;
 use App\Services\Artifacts\ReusableArtifactLifecycleService;
+use App\Services\StrategyConfigurationService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use InvalidArgumentException;
 use LogicException;
@@ -86,6 +87,126 @@ class ReusableArtifactLifecycleTest extends TestCase
 
         $this->expectException(InvalidArgumentException::class);
         $service->publish($draft, $owner, [['indicator_id' => 'rsi']]);
+    }
+
+    public function test_next_draft_and_implicit_publish_preserve_exact_artifact_and_indicator_pins(): void
+    {
+        $owner = User::factory()->create();
+        $service = app(ReusableArtifactLifecycleService::class);
+        $screener = $service->publish(
+            $service->createDraft($owner, ArtifactType::SCREENER, 'pinned_source', 'Pinned Source', $this->screenerEnvelope('pinned_source')),
+            $owner,
+        );
+        $strategyRules = app(StrategyConfigurationService::class)->defaultConfig();
+        $strategyRules['portfolio_rules'] = ['maximum_positions' => 7, 'custom_exit_rules' => [['key' => 'synthetic_rule', 'enabled' => true]]];
+        $strategyContent = $this->strategyEnvelope('pinned_strategy');
+        $strategyContent['definition'] = $strategyRules;
+        $effectiveRulesBefore = app(StrategyConfigurationService::class)->normalizeConfig($strategyRules);
+        $strategy = $service->publish(
+            $service->createDraft($owner, ArtifactType::STRATEGY, 'pinned_strategy', 'Pinned Strategy', $strategyContent),
+            $owner,
+            [
+                ['kind' => 'uses_screener', 'artifact_version_id' => $screener->id, 'required' => true],
+                ['kind' => 'uses_indicator', 'indicator_id' => 'rsi', 'indicator_version' => '1.0.0', 'required' => true],
+            ],
+        );
+
+        $next = $service->createNextDraft($strategy, $owner, '1.1.0');
+        $this->assertSame($screener->id, $next->dependencies->firstWhere('kind', 'uses_screener')->target_artifact_version_id);
+        $this->assertSame('1.0.0', $next->dependencies->firstWhere('kind', 'uses_indicator')->indicator_version);
+        $this->assertEquals($strategyContent, $next->content_json);
+
+        $published = $service->publish($next, $owner);
+        $this->assertCount(2, $published->dependencies);
+        $this->assertSame($screener->id, $published->dependencies->firstWhere('kind', 'uses_screener')->target_artifact_version_id);
+        $this->assertSame('1.0.0', $published->dependencies->firstWhere('kind', 'uses_indicator')->indicator_version);
+        $this->assertEquals($strategyContent, $published->content_json);
+        $this->assertEquals($effectiveRulesBefore, app(StrategyConfigurationService::class)->normalizeConfig($published->content_json['definition']));
+    }
+
+    public function test_publish_replaces_inherited_dependencies_exactly_and_rolls_back_invalid_replacement(): void
+    {
+        $owner = User::factory()->create();
+        $service = app(ReusableArtifactLifecycleService::class);
+        $first = $service->publish($service->createDraft($owner, ArtifactType::SCREENER, 'first_pin', 'First', $this->screenerEnvelope('first_pin')), $owner);
+        $second = $service->publish($service->createDraft($owner, ArtifactType::SCREENER, 'second_pin', 'Second', $this->screenerEnvelope('second_pin')), $owner);
+        $base = $service->publish($service->createDraft($owner, ArtifactType::STRATEGY, 'replacement', 'Replacement', $this->strategyEnvelope('replacement')), $owner, [
+            ['kind' => 'uses_screener', 'artifact_version_id' => $first->id],
+        ]);
+        $changed = $service->createNextDraft($base, $owner, '1.1.0');
+
+        try {
+            $service->publish($changed, $owner, [['kind' => 'uses_screener', 'artifact_version_id' => 999999999]]);
+            $this->fail('Invalid replacement must fail.');
+        } catch (InvalidArgumentException) {
+            $this->assertSame(ReusableArtifactVersion::STATUS_DRAFT, $changed->fresh()->status);
+            $this->assertCount(1, $changed->fresh('dependencies')->dependencies);
+        }
+
+        $published = $service->publish($changed, $owner, [['kind' => 'uses_screener', 'artifact_version_id' => $second->id]]);
+        $this->assertCount(1, $published->dependencies);
+        $this->assertSame($second->id, $published->dependencies->sole()->target_artifact_version_id);
+
+        $empty = $service->createNextDraft($published, $owner, '1.2.0');
+        $publishedEmpty = $service->publish($empty, $owner, []);
+        $this->assertCount(0, $publishedEmpty->dependencies);
+        $this->assertCount(1, $published->fresh('dependencies')->dependencies);
+    }
+
+    public function test_dependency_pin_cannot_mix_artifact_and_indicator_identity(): void
+    {
+        $owner = User::factory()->create();
+        $service = app(ReusableArtifactLifecycleService::class);
+        $target = $service->publish(
+            $service->createDraft($owner, ArtifactType::SCREENER, 'target', 'Target', $this->screenerEnvelope('target')),
+            $owner,
+        );
+        $draft = $service->createDraft($owner, ArtifactType::STRATEGY, 'mixed_pin', 'Mixed Pin', $this->strategyEnvelope('mixed_pin'));
+
+        $this->expectException(InvalidArgumentException::class);
+        $service->publish($draft, $owner, [[
+            'artifact_version_id' => $target->id,
+            'indicator_id' => 'rsi',
+            'indicator_version' => '1.0.0',
+        ]]);
+    }
+
+    public function test_duplicate_exact_dependency_pins_are_rejected_as_ambiguous(): void
+    {
+        $owner = User::factory()->create();
+        $service = app(ReusableArtifactLifecycleService::class);
+        $draft = $service->createDraft($owner, ArtifactType::STRATEGY, 'duplicate_pin', 'Duplicate Pin', $this->strategyEnvelope('duplicate_pin'));
+        $pin = ['kind' => 'uses_indicator', 'indicator_id' => 'rsi', 'indicator_version' => '1.0.0'];
+
+        $this->expectException(InvalidArgumentException::class);
+        $service->publish($draft, $owner, [$pin, $pin]);
+    }
+
+    public function test_next_draft_fails_closed_when_an_exact_dependency_pin_is_no_longer_accessible(): void
+    {
+        $sourceOwner = User::factory()->create();
+        $dependencyOwner = User::factory()->create();
+        $service = app(ReusableArtifactLifecycleService::class);
+        $dependency = $service->publish(
+            $service->createDraft($dependencyOwner, ArtifactType::SCREENER, 'restricted_pin', 'Restricted Pin', $this->screenerEnvelope('restricted_pin')),
+            $dependencyOwner,
+        );
+        $sharing = app(ArtifactSharingService::class);
+        $grant = $sharing->share($dependency, $dependencyOwner, $sourceOwner);
+        $strategy = $service->publish(
+            $service->createDraft($sourceOwner, ArtifactType::STRATEGY, 'restricted_strategy', 'Restricted Strategy', $this->strategyEnvelope('restricted_strategy')),
+            $sourceOwner,
+            [['kind' => 'uses_screener', 'artifact_version_id' => $dependency->id]],
+        );
+        $sharing->revoke($grant, $dependencyOwner);
+
+        try {
+            $service->createNextDraft($strategy, $sourceOwner, '1.1.0');
+            $this->fail('Creating a Draft with an inaccessible exact dependency pin must fail.');
+        } catch (InvalidArgumentException $error) {
+            $this->assertSame('Dependency version is not available in the owner Library.', $error->getMessage());
+        }
+        $this->assertSame(0, $strategy->artifact->versions()->where('status', ReusableArtifactVersion::STATUS_DRAFT)->count());
     }
 
     /** @return array<string, mixed> */

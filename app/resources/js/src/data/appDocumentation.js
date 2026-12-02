@@ -1885,10 +1885,12 @@ const APP_DOCUMENTATION_BASE = [
         controls: [
             { name: 'Artifact list', description: 'Search and filter reusable artifacts by type, status, and ownership.' },
             { name: 'Artifact detail', description: 'Inspect an immutable version, dependencies, bindings, and available lifecycle actions.' },
+            { name: 'Next-version Draft', description: 'A new Draft carries forward the published version’s exact dependency pins. Owners can review and edit the exact pin list before publishing; inaccessible, malformed, or duplicate pins are rejected.' },
         ],
         concepts: [
             { name: 'Immutable version', description: 'Published artifact versions remain stable; later edits create a new draft/version rather than rewriting history.' },
             { name: 'Artifact provenance', description: 'Bindings and dependent workflows retain the artifact/version identity used by the operation.' },
+            { name: 'Dependency version identity', description: 'Exact artifact version IDs are returned to the owning Library account only when that dependency version is currently accessible there.' },
         ],
         related: ['strategy-registry', 'screener-registry', 'indicator-registry'],
     },
