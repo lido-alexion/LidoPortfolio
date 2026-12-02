@@ -35,12 +35,14 @@ export function isAuthTransitionLeaseExpired() {
         || lease.expires <= Math.floor(Date.now() / 1000);
 }
 
-export async function beginAuthTransition() {
-    const expiredLease = isAuthTransitionLeaseExpired();
+export async function beginAuthTransition({ authenticated = false } = {}) {
     const response = await api.post('/auth/transition', {
         transition_id: getAuthTransitionId(),
     }, {
-        ...(expiredLease ? { skipAuthSessionSelector: true } : {}),
+        // Guest login/Google flows recover stale shared generations without
+        // selecting an old session. Logout must select the authenticated,
+        // role-local versioned cookie before advancing its generation.
+        ...(authenticated ? {} : { skipAuthSessionSelector: true }),
         headers: { 'X-Stox-Auth-Context': getAuthSessionContext() },
     });
     noteAuthTransition(response.data);

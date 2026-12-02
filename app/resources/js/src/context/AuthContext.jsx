@@ -153,7 +153,7 @@ export function AuthProvider({ children }) {
     const logout = useCallback(async () => {
         const generation = ++identityGeneration.current;
         if (isAuthTransitionLeaseExpired()) await ensureCsrfCookie({ force: true, transition: true });
-        const transition = await beginAuthTransition();
+        const transition = await beginAuthTransition({ authenticated: true });
         const previousUserId = userRef.current?.id;
         try {
             await api.post('/auth/logout', transition, { skipErrorToast: true });

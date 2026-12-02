@@ -7,6 +7,7 @@ import { beginAuthTransition, getAuthSessionSelector, isAuthTransitionLeaseExpir
 
 describe('auth namespace lease selectors', () => {
     beforeEach(() => {
+        api.post.mockReset();
         localStorage.clear();
         sessionStorage.clear();
         window.history.replaceState({}, '', '/login');
@@ -30,13 +31,26 @@ describe('auth namespace lease selectors', () => {
         vi.useRealTimers();
     });
 
-    it('omits an expired selector only while establishing a fresh lease', async () => {
+    it('omits the cached selector while a guest establishes a recoverable generation', async () => {
         localStorage.setItem('stox_auth_transition_id', 'a'.repeat(64));
         localStorage.setItem('stox_auth_transition_generation_investor', '2');
-        localStorage.setItem('stox_auth_transition_lease_investor', JSON.stringify({ expires: 1, signature: 'b'.repeat(64) }));
-        api.post.mockResolvedValueOnce({ data: { transition_id: 'a'.repeat(64), transition_generation: 3, transition_lease_expires: 9999999999, transition_lease_signature: 'c'.repeat(64) } });
+        const expires = Math.floor(Date.now() / 1000) + 100;
+        localStorage.setItem('stox_auth_transition_lease_investor', JSON.stringify({ expires, signature: 'b'.repeat(64) }));
+        api.post.mockResolvedValueOnce({ data: { transition_id: 'a'.repeat(64), transition_generation: 3, transition_lease_expires: expires, transition_lease_signature: 'c'.repeat(64) } });
         await beginAuthTransition();
         expect(api.post.mock.calls[0][2].skipAuthSessionSelector).toBe(true);
-        expect(getAuthSessionSelector()).toContain('.9999999999.');
+        expect(getAuthSessionSelector()).toContain(`.${expires}.`);
+        expect(getAuthSessionSelector()).toContain('.3');
+    });
+
+    it('selects the current role-local session when an authenticated user advances logout', async () => {
+        localStorage.setItem('stox_auth_transition_id', 'a'.repeat(64));
+        const expires = Math.floor(Date.now() / 1000) + 100;
+        localStorage.setItem('stox_auth_transition_generation_investor', '2');
+        localStorage.setItem('stox_auth_transition_lease_investor', JSON.stringify({ expires, signature: 'b'.repeat(64) }));
+        api.post.mockResolvedValueOnce({ data: { transition_id: 'a'.repeat(64), transition_generation: 3, transition_lease_expires: expires, transition_lease_signature: 'c'.repeat(64) } });
+        await beginAuthTransition({ authenticated: true });
+        expect(api.post.mock.calls[0][2].skipAuthSessionSelector).toBeUndefined();
+        expect(getAuthSessionSelector()).toContain('.3');
     });
 });
