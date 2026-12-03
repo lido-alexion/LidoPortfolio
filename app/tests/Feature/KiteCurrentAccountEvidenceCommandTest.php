@@ -124,7 +124,9 @@ class KiteCurrentAccountEvidenceCommandTest extends TestCase
     {
         [$user] = $this->connected(); $this->fake('OTHER');
         $this->assertSame(1, Artisan::call('stox:kite-current-account-evidence', ['user_id' => $user->id]));
-        $this->assertStringNotContainsString('OTHER', Artisan::output());
+        $output = Artisan::output();
+        $this->assertSame('provider_identity_mismatch', json_decode($output, true, flags: JSON_THROW_ON_ERROR)['reason']);
+        $this->assertStringNotContainsString('OTHER', $output);
     }
 
     public function test_missing_day_bucket_fails_closed_even_when_positions_request_succeeds(): void
@@ -181,7 +183,9 @@ class KiteCurrentAccountEvidenceCommandTest extends TestCase
             return Http::response($this->response(parse_url($request->url(), PHP_URL_PATH)));
         });
         $this->assertSame(1, Artisan::call('stox:kite-current-account-evidence', ['user_id' => $user->id]));
-        $this->assertStringNotContainsString('rotated-token', Artisan::output());
+        $output = Artisan::output();
+        $this->assertSame('session_changed', json_decode($output, true, flags: JSON_THROW_ON_ERROR)['reason']);
+        $this->assertStringNotContainsString('rotated-token', $output);
     }
 
     public function test_expiry_change_during_capture_fails_closed(): void
@@ -212,5 +216,104 @@ class KiteCurrentAccountEvidenceCommandTest extends TestCase
         [$user] = $this->connected();
         Http::fake(fn () => Http::response(['status' => 'success', 'data' => ['user_id' => 'AB1234']], 302));
         $this->assertSame(1, Artisan::call('stox:kite-current-account-evidence', ['user_id' => $user->id]));
+        $this->assertSame('provider_status_rejected', json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR)['reason']);
+    }
+
+    public function test_expired_session_is_reported_as_unusable_without_provider_reads(): void
+    {
+        [$user, $connection] = $this->connected();
+        $connection->expires_at = now()->subMinute();
+        $connection->save();
+        Http::preventStrayRequests();
+
+        $this->assertSame(1, Artisan::call('stox:kite-current-account-evidence', ['user_id' => $user->id]));
+        $report = json_decode(Artisan::output(), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame('provider_reads', $report['stage']);
+        $this->assertSame('session_unusable', $report['reason']);
+        Http::assertNothingSent();
+    }
+
+    public function test_provider_auth_rejection_is_distinct_without_claiming_expiry(): void
+    {
+        [$user] = $this->connected();
+        foreach ([401, 403] as $status) {
+            Http::fake(fn () => Http::response('private-auth-error-body', $status));
+            $this->assertSame(1, Artisan::call('stox:kite-current-account-evidence', ['user_id' => $user->id]));
+            $output = Artisan::output();
+            $this->assertSame('provider_auth_rejected', json_decode($output, true, flags: JSON_THROW_ON_ERROR)['reason']);
+            $this->assertStringNotContainsString('private-auth-error-body', $output);
+        }
+    }
+
+    public function test_provider_request_failure_is_categorized_without_exception_text(): void
+    {
+        [$user] = $this->connected();
+        Http::fake(fn () => throw new \RuntimeException('private-token-and-provider-body'));
+
+        $this->assertSame(1, Artisan::call('stox:kite-current-account-evidence', ['user_id' => $user->id]));
+        $output = Artisan::output();
+        $this->assertSame('provider_request_failed', json_decode($output, true, flags: JSON_THROW_ON_ERROR)['reason']);
+        $this->assertStringNotContainsString('private-token-and-provider-body', $output);
+    }
+
+    public function test_provider_shape_failure_is_categorized_without_provider_body(): void
+    {
+        [$user] = $this->connected();
+        Http::fake(fn () => Http::response('{"private":"provider-body-marker"}'));
+
+        $this->assertSame(1, Artisan::call('stox:kite-current-account-evidence', ['user_id' => $user->id]));
+        $output = Artisan::output();
+        $this->assertSame('provider_shape_rejected', json_decode($output, true, flags: JSON_THROW_ON_ERROR)['reason']);
+        $this->assertStringNotContainsString('provider-body-marker', $output);
+    }
+
+    public function test_final_profile_recheck_reports_status_failure_without_provider_body(): void
+    {
+        [$user] = $this->connected();
+        $profileReads = 0;
+        Http::fake(function ($request) use (&$profileReads) {
+            $path = parse_url($request->url(), PHP_URL_PATH);
+            if ($path === '/user/profile' && ++$profileReads === 2) {
+                return Http::response('private-provider-body', 503);
+            }
+
+            return Http::response($this->response($path));
+        });
+
+        $this->assertSame(1, Artisan::call('stox:kite-current-account-evidence', ['user_id' => $user->id]));
+        $output = Artisan::output();
+        $this->assertSame('provider_status_rejected', json_decode($output, true, flags: JSON_THROW_ON_ERROR)['reason']);
+        $this->assertStringNotContainsString('private-provider', $output);
+    }
+
+    public function test_session_change_during_final_profile_recheck_is_categorized(): void
+    {
+        [$user, $connection] = $this->connected();
+        $profileReads = 0;
+        Http::fake(function ($request) use (&$profileReads, $connection) {
+            $path = parse_url($request->url(), PHP_URL_PATH);
+            if ($path === '/user/profile' && ++$profileReads === 2) {
+                $changed = $connection->fresh();
+                $changed->access_token = 'rotated-final-token';
+                $changed->save();
+            }
+
+            return Http::response($this->response($path));
+        });
+
+        $this->assertSame(1, Artisan::call('stox:kite-current-account-evidence', ['user_id' => $user->id]));
+        $output = Artisan::output();
+        $this->assertSame('session_changed', json_decode($output, true, flags: JSON_THROW_ON_ERROR)['reason']);
+        $this->assertStringNotContainsString('rotated-final-token', $output);
+    }
+
+    public function test_unknown_failure_uses_fixed_reason_and_never_emits_exception_text(): void
+    {
+        $privateMarker = 'PRIVATE_IDENTIFIER_MARKER';
+        $this->assertSame(1, Artisan::call('stox:kite-current-account-evidence', ['user_id' => $privateMarker]));
+        $output = Artisan::output();
+        $report = json_decode($output, true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame(['passed' => false, 'stage' => 'session', 'reason' => 'unexpected_failure'], $report);
+        $this->assertStringNotContainsString($privateMarker, $output);
     }
 }
