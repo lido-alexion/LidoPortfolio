@@ -6,6 +6,7 @@ use App\Engines\Evaluation\EvaluationEngine;
 use App\Engines\Evaluation\EvaluationParameterResolver;
 use App\Engines\Support\ApiEnvelope;
 use App\Http\Controllers\Controller;
+use App\Models\PortfolioProfile;
 use App\Models\TradingStrategy;
 use App\Services\StrategyConfigurationService;
 use Illuminate\Http\JsonResponse;
@@ -22,6 +23,9 @@ class EvaluationController extends Controller
     public function evaluationRunsStore(): JsonResponse
     {
         $profile = \activePortfolio();
+        if ($profile->isPaper() && $profile->simulation_state === PortfolioProfile::SIMULATION_PAUSED) {
+            return ApiEnvelope::error('PAPER_SIMULATION_PAUSED', 'Evaluation is unavailable while Paper simulation is paused.', 422);
+        }
 
         $hasStrategies = TradingStrategy::query()->where('profile_id', $profile->id)->exists();
         $hasEnabledStrategy = TradingStrategy::query()->where('profile_id', $profile->id)

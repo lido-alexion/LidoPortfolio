@@ -5,6 +5,7 @@ namespace Tests\Feature;
 use App\Models\TradingStrategy;
 use App\Models\TradingStrategyVersion;
 use App\Models\StrategyScreener;
+use App\Models\ReusableArtifactDependency;
 use App\Models\User;
 use App\Services\Artifacts\ArtifactBindingService;
 use App\Services\Artifacts\ArtifactRuntimeBindingResolver;
@@ -216,6 +217,117 @@ class ArtifactRuntimeBindingResolverTest extends TestCase
         $this->expectException(\InvalidArgumentException::class);
         $this->expectExceptionMessage('conflicting local and portable identities');
         $bindings->bind($profile, $conflictVersion, $owner, [], true);
+    }
+
+    public function test_runtime_resolution_fails_closed_for_missing_or_mismatched_screener_pins(): void
+    {
+        $owner = User::factory()->create();
+        $profile = $this->defaultPortfolioFor($owner);
+        $lifecycle = app(ReusableArtifactLifecycleService::class);
+        $bindings = app(ArtifactBindingService::class);
+        $screener = $lifecycle->publish($lifecycle->createDraft(
+            $owner, ArtifactType::SCREENER, 'runtime_pin', 'Runtime Pin', $this->screenerEnvelope('runtime_pin', 50),
+        ), $owner);
+        $bindings->bind($profile, $screener, $owner, [], true);
+
+        $strategyContent = $this->envelope(60);
+        $strategyContent['definition']['eligibility_sources'] = [[
+            'screener_slug' => 'runtime_pin', 'enabled' => true,
+        ]];
+        $strategyContent['definition']['exit_strategy'] = [
+            'enabled' => true,
+            'mode' => 'any',
+            'rules' => [[
+                'key' => 'screener_exit',
+                'screener_slug' => 'runtime_pin',
+                'enabled' => true,
+            ]],
+        ];
+        $strategyArtifact = $lifecycle->publish($lifecycle->createDraft(
+            $owner, ArtifactType::STRATEGY, 'runtime_pin_strategy', 'Runtime Pin Strategy', $strategyContent,
+        ), $owner, [['kind' => 'uses_screener', 'artifact_version_id' => $screener->id]]);
+        $bindings->bind($profile, $strategyArtifact, $owner, [], true);
+        $strategy = TradingStrategy::query()->where('profile_id', $profile->id)
+            ->where('reusable_artifact_id', $strategyArtifact->artifact_id)->firstOrFail();
+        $legacyVersion = $strategy->activeVersion()->firstOrFail();
+        $link = StrategyScreener::query()->where('strategy_version_id', $legacyVersion->id)->sole();
+        $resolver = app(ArtifactRuntimeBindingResolver::class);
+
+        $resolved = $resolver->forStrategyVersion($profile, $legacyVersion);
+        $this->assertNotNull($resolved);
+        $this->assertArrayHasKey('screener_id', $resolved->definition['eligibility_sources'][0], json_encode($resolved->definition));
+        $this->assertSame((int) $link->screener_id, (int) $resolved->definition['eligibility_sources'][0]['screener_id']);
+        $this->assertSame((int) $link->screener_version_id, (int) $resolved->definition['eligibility_sources'][0]['screener_version_id']);
+        $this->assertSame((int) $link->screener_id, (int) $resolved->definition['exit_strategy']['rules'][0]['screener_id']);
+        $this->assertSame((int) $link->screener_version_id, (int) $resolved->definition['exit_strategy']['rules'][0]['screener_version_id']);
+        $link->forceFill(['enabled' => false])->save();
+        $this->assertNull($resolver->forStrategyVersion($profile, $legacyVersion));
+        $link->forceFill(['enabled' => true])->save();
+
+        // A legacy ID that conflicts with the portable dependency must not be
+        // allowed to select another current Portfolio Screener.
+        $foreignArtifact = $lifecycle->publish($lifecycle->createDraft(
+            $owner, ArtifactType::SCREENER, 'foreign_runtime_pin', 'Foreign Runtime Pin',
+            $this->screenerEnvelope('foreign_runtime_pin', 35),
+        ), $owner);
+        $bindings->bind($profile, $foreignArtifact, $owner, [], true);
+        $foreignScreener = \App\Models\Screener::query()->where('profile_id', $profile->id)
+            ->where('reusable_artifact_id', $foreignArtifact->artifact_id)->firstOrFail();
+        $poisonedContent = $strategyArtifact->fresh()->content_json;
+        $poisonedContent['definition']['eligibility_sources'][0]['screener_id'] = (int) $foreignScreener->id;
+        \Illuminate\Support\Facades\DB::table('portfolio_reusable_artifact_versions')
+            ->where('id', $strategyArtifact->id)->update(['content_json' => json_encode($poisonedContent)]);
+        $this->assertNull($resolver->forStrategyVersion($profile, $legacyVersion));
+
+        // Missing immutable dependency evidence must not reach the downstream
+        // portable-slug resolver, which could otherwise choose the current pin.
+        ReusableArtifactDependency::query()->where('source_version_id', $strategyArtifact->id)->delete();
+        $restoredContent = $strategyArtifact->fresh()->content_json;
+        unset($restoredContent['definition']['eligibility_sources'][0]['screener_id']);
+        \Illuminate\Support\Facades\DB::table('portfolio_reusable_artifact_versions')
+            ->where('id', $strategyArtifact->id)->update(['content_json' => json_encode($restoredContent)]);
+        $this->assertNull($resolver->forStrategyVersion($profile, $legacyVersion));
+
+        // A legacy-only ID is not a fallback when immutable dependency evidence
+        // is absent, even if it names an enabled current Screener in this Portfolio.
+        $currentScreener = \App\Models\Screener::query()->findOrFail($link->screener_id);
+        $restoredContent['definition']['eligibility_sources'][0]['screener_id'] = (int) $currentScreener->id;
+        \Illuminate\Support\Facades\DB::table('portfolio_reusable_artifact_versions')
+            ->where('id', $strategyArtifact->id)->update(['content_json' => json_encode($restoredContent)]);
+        $this->assertNull($resolver->forStrategyVersion($profile, $legacyVersion));
+        unset($restoredContent['definition']['eligibility_sources'][0]['screener_id']);
+        \Illuminate\Support\Facades\DB::table('portfolio_reusable_artifact_versions')
+            ->where('id', $strategyArtifact->id)->update(['content_json' => json_encode($restoredContent)]);
+
+        // A StrategyScreener link to a different runtime snapshot is equally
+        // unresolved, even when the local Screener identity itself still agrees.
+        $dependency = ReusableArtifactDependency::query()->create([
+            'source_version_id' => $strategyArtifact->id,
+            'target_artifact_version_id' => $screener->id,
+            'kind' => 'uses_screener',
+            'required' => true,
+        ]);
+
+        // Missing runtime pin and ambiguous immutable dependency records both
+        // fail closed instead of selecting a current or first matching version.
+        $pinnedVersionId = $link->screener_version_id;
+        $link->forceFill(['screener_version_id' => null])->save();
+        $this->assertNull($resolver->forStrategyVersion($profile, $legacyVersion));
+        $link->forceFill(['screener_version_id' => $pinnedVersionId])->save();
+        $ambiguousDependency = $dependency->replicate();
+        $ambiguousDependency->save();
+        $this->assertNull($resolver->forStrategyVersion($profile, $legacyVersion));
+        $ambiguousDependency->delete();
+
+        $screenerVersion = \App\Models\ScreenerVersion::query()->findOrFail($link->screener_version_id);
+        \Illuminate\Support\Facades\DB::table('portfolio_screener_versions')->where('id', $screenerVersion->id)->update([
+            'metadata_json' => json_encode([
+            ...($screenerVersion->metadata_json ?? []),
+            'reusable_artifact_version_id' => $foreignArtifact->id,
+            ]),
+        ]);
+        $this->assertNull($resolver->forStrategyVersion($profile, $legacyVersion));
+        $this->assertSame($strategyArtifact->id, $dependency->fresh()->source_version_id);
     }
 
     public function test_strategy_content_cannot_spoof_legacy_projection_marker_for_eligibility_or_exit_screeners(): void
