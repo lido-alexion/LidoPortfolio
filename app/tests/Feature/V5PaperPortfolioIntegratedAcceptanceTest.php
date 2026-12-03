@@ -163,7 +163,7 @@ class V5PaperPortfolioIntegratedAcceptanceTest extends TestCase
         $run = ScreenerRun::query()->create([
             'screener_id' => $paperScreener->id,
             'screener_version_id' => $runtimeScreenerV1->id,
-            'triggered_by' => 'synthetic_acceptance',
+            'triggered_by' => 'manual',
             'status' => 'completed',
             'started_at' => now(),
             'finished_at' => now(),
