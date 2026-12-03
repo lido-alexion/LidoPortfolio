@@ -3,12 +3,18 @@
 namespace Tests\Feature;
 
 use App\Engines\Pipeline\DailyDecisionPipeline;
+use App\Engines\Notification\NotificationEngine;
 use App\Models\Holding;
+use App\Models\PipelineRun;
+use App\Models\PortfolioProfile;
 use App\Models\Stock;
 use App\Models\StockPrice;
 use App\Models\TradingRecommendation;
 use App\Models\User;
 use App\Models\WatchlistItem;
+use App\Services\Artifacts\ArtifactBindingService;
+use App\Services\Artifacts\ArtifactType;
+use App\Services\Artifacts\ReusableArtifactLifecycleService;
 use App\Services\WatchlistService;
 use App\Support\TradingOsConfig;
 use Illuminate\Foundation\Testing\RefreshDatabase;
@@ -329,6 +335,51 @@ class TradingOsPipelineTest extends TestCase
         $this->assertStringNotContainsString('authorization', strtolower($encoded));
     }
 
+    public function test_paused_paper_skips_decision_stages_before_market_data_or_recommendations(): void
+    {
+        [, $profile] = $this->seedWatchlistWithTrend();
+        $profile->forceFill([
+            'portfolio_type' => PortfolioProfile::TYPE_PAPER,
+            'simulation_state' => PortfolioProfile::SIMULATION_PAUSED,
+        ])->save();
+
+        $result = app(DailyDecisionPipeline::class)->run($profile, ['notify' => true, 'review' => true]);
+
+        $this->assertSame('completed', $result['pipeline_run']->status);
+        $this->assertSame(['skipped' => true, 'reason' => 'paper_simulation_paused'], $result['stages']['decision']);
+        $this->assertSame(['skipped' => true, 'reason' => 'paper_portfolio'], $result['stages']['notification']);
+        $this->assertArrayNotHasKey('data_status', $result['stages']);
+        $this->assertArrayNotHasKey('discovery', $result['stages']);
+        $this->assertArrayNotHasKey('evaluation', $result['stages']);
+        $this->assertArrayNotHasKey('recommendation', $result['stages']);
+        $this->assertSame(1, PipelineRun::query()->where('profile_id', $profile->id)->count());
+        $this->assertSame(0, TradingRecommendation::query()->where('profile_id', $profile->id)->count());
+    }
+
+    public function test_paper_recommendation_pipeline_suppresses_external_recommendation_notifications(): void
+    {
+        [, $profile] = $this->seedWatchlistWithTrend();
+        $profile->forceFill([
+            'portfolio_type' => PortfolioProfile::TYPE_PAPER,
+            'simulation_state' => PortfolioProfile::SIMULATION_ACTIVE,
+        ])->save();
+        $owner = $profile->user;
+        $lifecycle = app(ReusableArtifactLifecycleService::class);
+        $strategyVersion = $lifecycle->publish(
+            $lifecycle->createDraft($owner, ArtifactType::STRATEGY, 'paper-notification-strategy', 'Paper Notification Strategy', $this->paperStrategyEnvelope()),
+            $owner,
+        );
+        app(ArtifactBindingService::class)->bind($profile, $strategyVersion, $owner, ['allocation_pct' => 35], true);
+        $this->mock(NotificationEngine::class)->shouldNotReceive('notifyRecommendations');
+
+        $result = app(DailyDecisionPipeline::class)->run($profile, ['notify' => true, 'review' => false]);
+
+        $this->assertSame('completed', $result['pipeline_run']->status);
+        $this->assertTrue($result['stages']['recommendation']['count'] >= 1);
+        $this->assertSame(['skipped' => true, 'reason' => 'paper_portfolio'], $result['stages']['notification']);
+        $this->assertGreaterThan(0, TradingRecommendation::query()->where('profile_id', $profile->id)->count());
+    }
+
     /**
      * @return array{0: User, 1: \App\Models\PortfolioProfile, 2: Stock}
      */
@@ -417,5 +468,27 @@ class TradingOsPipelineTest extends TestCase
             'data_source' => 'test',
             'created_at' => now(),
         ]);
+    }
+
+    /** @return array<string, mixed> */
+    private function paperStrategyEnvelope(): array
+    {
+        return [
+            'schema_version' => '1.0',
+            'artifact_type' => 'strategy',
+            'slug' => 'paper-notification-strategy',
+            'name' => 'Paper Notification Strategy',
+            'metadata' => ['scope' => 'account', 'status' => 'draft', 'origin' => 'user'],
+            'definition' => [
+                'scoring_model' => [[
+                    'key' => 'momentum_score',
+                    'enabled' => true,
+                    'weight' => 100,
+                    'parameters' => ['rsi_period' => 14],
+                ]],
+                'eligibility_sources' => [],
+                'thresholds' => ['open_position' => 60],
+            ],
+        ];
     }
 }

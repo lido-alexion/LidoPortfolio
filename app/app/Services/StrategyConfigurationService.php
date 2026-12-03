@@ -642,6 +642,12 @@ class StrategyConfigurationService
                     'factory_key' => $src['factory_key'] ?? $src['screener_factory_key'] ?? null,
                     'screener_factory_key' => $src['screener_factory_key'] ?? $src['factory_key'] ?? null,
                     'screener_slug' => $src['screener_slug'] ?? null,
+                    // Artifact projection supplies this exact immutable runtime
+                    // version. Dropping it here lets junction sync silently
+                    // replace the dependency pin with the Screener's current version.
+                    'screener_version_id' => isset($src['screener_version_id'])
+                        ? (int) $src['screener_version_id']
+                        : null,
                     'enabled' => (bool) ($src['enabled'] ?? true),
                     'priority' => (int) ($src['priority'] ?? ($i + 1)),
                     'display_order' => (int) ($src['display_order'] ?? $i),

@@ -8,6 +8,7 @@ use App\Engines\Support\ApiEnvelope;
 use App\Http\Controllers\Controller;
 use App\Telemetry\LidoTelemetry;
 use App\Telemetry\LidoTelemetryCatalog;
+use App\Models\PortfolioProfile;
 use App\Models\TradingRecommendation;
 use App\Services\CashManagementService;
 use App\Support\TradingOsConfig;
@@ -27,9 +28,12 @@ class RecommendationController extends Controller
     public function recommendationsGenerate(): JsonResponse
     {
         $profile = \activePortfolio();
+        if ($profile->isPaper() && $profile->simulation_state === PortfolioProfile::SIMULATION_PAUSED) {
+            return ApiEnvelope::error('PAPER_SIMULATION_PAUSED', 'Recommendation generation is unavailable while Paper simulation is paused.', 422);
+        }
         $result = $this->recommendation->generate($profile);
 
-        if (TradingOsConfig::notificationNotifyOnGenerate()) {
+        if (! $profile->isPaper() && TradingOsConfig::notificationNotifyOnGenerate()) {
             $this->notification->notifyRecommendations($profile, $result['recommendations']);
         }
 

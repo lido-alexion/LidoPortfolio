@@ -67,6 +67,18 @@ class DailyDecisionPipeline
         ];
 
         try {
+            if ($profile->isPaper() && $profile->simulation_state === PortfolioProfile::SIMULATION_PAUSED) {
+                $stages['decision'] = ['skipped' => true, 'reason' => 'paper_simulation_paused'];
+                $stages['notification'] = ['skipped' => true, 'reason' => 'paper_portfolio'];
+                $pipeline->forceFill([
+                    'status' => 'completed',
+                    'completed_at' => now(),
+                    'stages_json' => $stages,
+                ])->save();
+
+                return ['pipeline_run' => $pipeline->fresh(), 'stages' => $stages];
+            }
+
             $stages['data_status'] = $this->data->datasetStatus();
             $freshness = $this->datasetFreshness->evaluate($pipelineAt);
             $stages['publish_gate'] = $freshness;
@@ -125,14 +137,17 @@ class DailyDecisionPipeline
                 $stages['broker_automatic'] = ['skipped' => true, 'reason' => 'mode_'.$profile->executionMode()];
             }
 
-            if ($notify && count($allRecs) > 0) {
+            if (! $profile->isPaper() && $notify && count($allRecs) > 0) {
                 $notifications = $this->notification->notifyRecommendations($profile, $allRecs);
                 $stages['notification'] = [
                     'count' => count($notifications),
                     'delivered' => count(array_filter($notifications, fn ($n) => $n->status === 'delivered')),
                 ];
             } else {
-                $stages['notification'] = ['skipped' => true];
+                $stages['notification'] = [
+                    'skipped' => true,
+                    ...($profile->isPaper() ? ['reason' => 'paper_portfolio'] : []),
+                ];
             }
 
             $stages['positions'] = [
