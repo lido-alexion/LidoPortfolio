@@ -6459,6 +6459,8 @@ td:has(.lido-invested-cell):focus-within .lido-invested-tx-link {
 
 .google-identity-settings .card-body {
     width: min(100%, 32rem);
+    min-width: 0;
+    padding-inline: 0.9375rem;
 }
 
 .google-identity-provider {
@@ -6557,5 +6559,7 @@ td:has(.lido-invested-cell):focus-within .lido-invested-tx-link {
     flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
+    width: 100%;
     max-width: 100%;
+    min-width: 0;
 }

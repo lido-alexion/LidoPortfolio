@@ -746,6 +746,7 @@ test('admin profile exposes Google linking in admin context without investor por
                 buttonCancelOverlap: frame.right > cancel.left && frame.left < cancel.right
                     && frame.bottom > cancel.top && frame.top < cancel.bottom,
                 withinViewport: frame.left >= 0 && frame.right <= viewportWidth && cancel.left >= 0 && cancel.right <= viewportWidth,
+                cardBodyWithinViewport: card.left >= 0 && card.right <= viewportWidth,
                 noDocumentOverflow: document.documentElement.scrollWidth <= viewportWidth,
                 frameFitsProvider: frame.left >= provider.left && frame.right <= provider.right,
                 childFitsFrame: child.left >= 0 && child.right <= frame.width,
@@ -766,6 +767,7 @@ test('admin profile exposes Google linking in admin context without investor por
         }
         expect(geometry.buttonCancelOverlap).toBeFalsy();
         expect(geometry.withinViewport).toBeTruthy();
+        expect(geometry.cardBodyWithinViewport).toBeTruthy();
         expect(geometry.noDocumentOverflow).toBeTruthy();
         expect(geometry.frameFitsProvider).toBeTruthy();
         expect(geometry.childFitsFrame).toBeTruthy();
@@ -779,12 +781,20 @@ test('admin profile exposes Google linking in admin context without investor por
         }
         expect(geometry.cardBodyWidth).toBeGreaterThanOrEqual(geometry.actionsWidth);
     };
+    const resizeAndSettle = async (viewportSize) => {
+        await page.setViewportSize(viewportSize);
+        await page.waitForFunction(() => {
+            const layoutElements = document.querySelectorAll('.lido-header, .lido-main, .google-identity-settings, .google-identity-settings .card-body');
+            return [...layoutElements].every(element => element.getAnimations().every(animation => animation.playState !== 'running'));
+        });
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    };
     await checkProviderCancelGeometry();
-    await page.setViewportSize({ width: 1440, height: 900 });
+    await resizeAndSettle({ width: 1440, height: 900 });
     await checkProviderCancelGeometry();
-    await page.setViewportSize({ width: 390, height: 844 });
+    await resizeAndSettle({ width: 390, height: 844 });
     await checkProviderCancelGeometry();
-    await page.setViewportSize({ width: 320, height: 760 });
+    await resizeAndSettle({ width: 320, height: 760 });
     await checkProviderCancelGeometry();
     await page.frameLocator('.google-identity-provider iframe').getByRole('button', { name: 'Synthetic Google' }).click();
     await expect(page.getByRole('status')).toContainText('verified Google email must match');
