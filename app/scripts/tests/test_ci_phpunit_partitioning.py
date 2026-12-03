@@ -362,6 +362,82 @@ class PhpunitPartitioningTests(unittest.TestCase):
             self.assertNotIn("private-dataset-value", artifact_text)
             self.assertNotIn(expected[0], artifact_text)
 
+    def test_schema2_reconciles_full_inventory_with_both_allowlisted_skip_lifecycles(self):
+        """Match the hosted 12-partition case totals and PHPUnit skip event shapes."""
+        import json
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            app = root / "app"
+            counts = [298, 284, 185, 273, 277, 294, 287, 295, 293, 279, 293, 133]
+            skip_ids = iter(sorted(partitioner.EXPECTED_OPTIONAL_SKIP_CASES))
+            files = []
+            outcomes = {}
+            for partition_index, count in enumerate(counts, start=1):
+                case_ids = []
+                for case_index in range(count):
+                    if partition_index == 1 and case_index == 0:
+                        case_id = next(skip_ids)
+                    elif partition_index == 1 and case_index == 1:
+                        case_id = next(skip_ids)
+                    else:
+                        case_id = f"Tests\\Feature\\Partition{partition_index:02d}Test::test_{case_index}"
+                    case_ids.append(case_id)
+                    outcomes[case_id] = (["Skipped"] if partition_index == 1 and case_index == 0
+                                         else ["Skipped", "Finished"]
+                                         if partition_index == 1 and case_index == 1 else ["Finished"])
+                files.append(self.make_test_file(app / "tests", "Feature",
+                                                 f"Partition{partition_index:02d}", case_ids))
+
+            inventory = validate_source_inventory(files, app)
+            batches = partition_inventory(files)
+            self.assertEqual([sum(len(item.case_ids) for item in batch) for batch in batches], counts)
+            groups = []
+            for index, batch in enumerate(batches, start=1):
+                expected = [case_id for item in batch for case_id in item.case_ids]
+                batch_outcomes = {case_id: outcomes[case_id] for case_id in expected}
+                group = partitioner._partition_record(batch, index, expected, batch_outcomes, 0, None,
+                                                      0.01, root / f"events-{index:03d}.txt",
+                                                      expected_optional_skips=partitioner.EXPECTED_OPTIONAL_SKIP_CASES,
+                                                      app_dir=app)
+                group["functional_groups"] = sorted({partitioner.functional_group(item, app) for item in batch})
+                group["functional_group"] = group["functional_groups"][0]
+                groups.append(group)
+            case_results = {name: sum(case["result"] == name for group in groups for case in group["cases"])
+                            for name in ("passed", "skipped", "failed", "missing", "invalid", "unexpected")}
+            work = root / "work"
+            work.mkdir()
+            (work / "phpunit-functional-inventory.json").write_text(json.dumps(inventory))
+            (work / "phpunit-run-summary.json").write_text(json.dumps({
+                "status": "passed", "exit_code": 0, "cases": sum(counts), "partitions": len(counts),
+                "completed_partitions": len(counts), "case_results": case_results,
+                "attempt_identity": {"run_id": "1234", "run_attempt": "1", "commit_sha": "a" * 40},
+                "groups": groups,
+            }))
+
+            result = partitioner._write_artifact_evidence(
+                work, app, "1234", "1", "a" * 40, pre_upload_backend_status="success")
+            self.assertEqual(result, 0, json.loads((work / "artifact-evidence.json").read_text())[
+                "evidence_validation"]["errors"])
+            receipt = json.loads((work / "artifact-evidence.json").read_text())
+            self.assertTrue(receipt["evidence_validation"]["valid"])
+            self.assertEqual(receipt["runner_backend_status_relation"], "matches")
+            self.assertEqual(receipt["inventory"]["case_count"], sum(counts))
+            self.assertEqual(receipt["partitions"][0]["cases"][0]["result"], "skipped")
+            self.assertEqual(receipt["partitions"][0]["cases"][1]["result"], "skipped")
+
+            # The same event order remains invalid for any case outside the
+            # explicit skip allowlist.
+            summary_path = work / "phpunit-run-summary.json"
+            summary = json.loads(summary_path.read_text())
+            summary["groups"][0]["cases"][2]["observed_events"] = ["Skipped", "Finished"]
+            summary["groups"][0]["cases"][2]["result"] = "skipped"
+            summary["case_results"]["passed"] -= 1
+            summary["case_results"]["skipped"] += 1
+            summary_path.write_text(json.dumps(summary))
+            self.assertEqual(partitioner._write_artifact_evidence(work, app, "1234", "1", "a" * 40), 1)
+            rejected = json.loads((work / "artifact-evidence.json").read_text())
+            self.assertIn("invalid-terminal-event-sequence", rejected["evidence_validation"]["errors"])
+
     def test_actual_subprocess_failure_does_not_emit_or_upload_raw_diagnostics(self):
         import json
         import os

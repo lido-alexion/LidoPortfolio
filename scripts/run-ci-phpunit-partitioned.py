@@ -1260,8 +1260,18 @@ def _write_artifact_evidence(work_dir: Path, app_dir: Path, run_id: str, attempt
                 failure_events = {"Failed", "Errored", "Marked Incomplete", "Considered Risky", "Risky"}
                 valid_failure_sequence = (len(events) in {1, 2} and events[0] in failure_events
                                           and (len(events) == 1 or events[1] == "Finished"))
+                # PHPUnit may emit both Test Skipped and Test Finished for a
+                # runtime skip. The runner accepts this lifecycle for the two
+                # explicitly allowlisted optional skips; reconciliation must
+                # apply the same narrow rule instead of rejecting its own
+                # successful aggregate.
+                valid_optional_skip_sequence = (
+                    case.get("case_id") in EXPECTED_OPTIONAL_SKIP_CASES
+                    and events == ["Skipped", "Finished"]
+                )
                 if len(set(events)) != len(events) or (
-                        "Finished" in events and events != ["Finished"] and not valid_failure_sequence):
+                        "Finished" in events and events != ["Finished"] and not valid_failure_sequence
+                        and not valid_optional_skip_sequence):
                     validation_errors.append("invalid-terminal-event-sequence")
                 case_duration = case.get("duration_seconds")
                 if case_duration is not None and (type(case_duration) not in {int, float}
