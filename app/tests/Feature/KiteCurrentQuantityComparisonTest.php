@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Console\Commands\CompareKiteCurrentQuantityCommand;
 use App\Models\BrokerConnection;
 use App\Models\BrokerInstrument;
 use App\Models\Holding;
@@ -173,6 +174,18 @@ class KiteCurrentQuantityComparisonTest extends TestCase
         $this->assertSame('provider_capture', $report['stage']);
         $this->assertSame('response_rejected', $report['reason_code']);
         $this->assertStringNotContainsString('provider-secret-error-payload', $output);
+    }
+
+    public function test_unexpected_failure_message_maps_to_generic_non_sensitive_diagnostic(): void
+    {
+        $command = new CompareKiteCurrentQuantityCommand();
+        $safeFailure = new \ReflectionMethod($command, 'safeFailure');
+        $safeFailure->setAccessible(true);
+
+        $this->assertSame(
+            ['comparison', 'unexpected_failure'],
+            $safeFailure->invoke($command, 'synthetic-private-account security-name quantity provider-payload')
+        );
     }
 
     public function test_ambiguous_live_profile_fails_before_any_provider_read(): void
