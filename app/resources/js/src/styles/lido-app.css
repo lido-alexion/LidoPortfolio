@@ -6459,11 +6459,42 @@ td:has(.lido-invested-cell):focus-within .lido-invested-tx-link {
 
 .google-identity-settings .card-body {
     width: min(100%, 32rem);
+    min-width: 0;
+    padding-inline: 0.9375rem;
 }
 
 .google-identity-provider {
+    flex: 0 0 auto;
+    display: flex;
+    align-items: center;
+    justify-content: flex-start;
+    width: max-content;
     max-width: 100%;
-    overflow: hidden;
+    min-height: 2.5rem;
+    overflow: visible;
+}
+
+.google-identity-linked-indicator {
+    display: inline-flex;
+    flex: 0 0 1.125rem;
+    align-items: center;
+    justify-content: center;
+    width: 1.125rem;
+    height: 1.125rem;
+    border-radius: 50%;
+    background-color: var(--bs-success, #198754);
+    color: #fff;
+}
+
+.google-identity-linked-indicator svg {
+    display: block;
+    width: 0.75rem;
+    height: 0.75rem;
+    fill: none;
+    stroke: currentColor;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    stroke-width: 2;
 }
 
 .google-identity-settings .btn {
@@ -6525,23 +6556,10 @@ td:has(.lido-invested-cell):focus-within .lido-invested-tx-link {
 
 .google-identity-connect-actions {
     display: flex;
-    flex-wrap: nowrap;
+    flex-wrap: wrap;
     align-items: center;
     gap: 0.5rem;
+    width: 100%;
     max-width: 100%;
-}
-
-.google-identity-provider {
-    flex: 0 0 120px;
-    display: flex;
-    align-items: center;
-    justify-content: flex-start;
-    min-height: 2.5rem;
-    max-width: 100%;
-}
-
-@media (max-width: 320px) {
-    .google-identity-connect-actions {
-        flex-wrap: wrap;
-    }
+    min-width: 0;
 }

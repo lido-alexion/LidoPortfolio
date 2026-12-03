@@ -122,7 +122,9 @@ it('gates unlink on a nonempty password and displays a green linked check', asyn
     api.get.mockImplementation(path => Promise.resolve({ data: path.endsWith('/config') ? { enabled: true } : { linked: true, email: 'linked@example.test' } }));
     api.delete.mockRejectedValue({ response: { status: 422, data: { message: 'Current password is incorrect.' } } });
     render(<GoogleIdentitySettings />);
-    expect(await screen.findByLabelText('Linked')).toBeVisible();
+    const linkedIndicator = await screen.findByLabelText('Linked');
+    expect(linkedIndicator).toHaveClass('google-identity-linked-indicator');
+    expect(linkedIndicator.querySelector('svg path')).toHaveAttribute('d', 'm3.25 8.1 3.05 3.05 6.45-6.45');
     const unlink = screen.getByRole('button', { name: 'Unlink Google' });
     expect(unlink).toBeDisabled();
     expect(unlink.parentElement).toHaveAttribute('aria-describedby', 'google-identity-action-tooltip-text');
