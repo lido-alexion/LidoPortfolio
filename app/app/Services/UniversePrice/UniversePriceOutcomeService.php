@@ -31,6 +31,7 @@ class UniversePriceOutcomeService
         $ignoredGaps = collect();
         $covered = [];
         $coveredSource = [];
+        $coveredPriceSha = [];
         $existingOutcomes = [];
         $states = [];
         foreach (array_chunk($ids, 500) as $idChunk) {
@@ -40,12 +41,14 @@ class UniversePriceOutcomeService
             $priceQuery = StockPrice::query()->whereIn('stock_id', $idChunk)
                 ->whereDate('price_date', '>=', reset($dates))
                 ->whereDate('price_date', '<=', end($dates));
-            foreach ($priceQuery->get(['stock_id', 'price_date', 'provider_source', 'data_source']) as $price) {
+            foreach ($priceQuery->get(['id', 'stock_id', 'price_date', 'open_price', 'high_price', 'low_price',
+                'close_price', 'adjusted_close_price', 'volume', 'provider_source', 'data_source', 'created_at']) as $price) {
                 // Preserve the DATE column's stored session date. Converting
                 // midnight UTC through the app timezone can shift it to tomorrow.
                 $sessionDate = substr((string) $price->getRawOriginal('price_date'), 0, 10);
                 $covered[(int) $price->stock_id][$sessionDate] = true;
                 $coveredSource[(int) $price->stock_id][$sessionDate] = $price->provider_source ?: $price->data_source;
+                $coveredPriceSha[(int) $price->stock_id][$sessionDate] = $this->priceRowSha256($price, $sessionDate);
             }
             foreach (DB::table('portfolio_universe_price_session_outcomes')->whereIn('stock_id', $idChunk)
                 ->whereBetween('session_date', [reset($dates), end($dates)])->get() as $row) {
@@ -63,6 +66,9 @@ class UniversePriceOutcomeService
                 $files[$file['exchange'].':'.$file['date']] = $file;
             }
         }
+        $stockIdsByExchange = $stockList->groupBy('exchange')->map(fn ($exchangeStocks) =>
+            $exchangeStocks->mapWithKeys(fn ($stock) => [(int) $stock->id => true])->all()
+        )->all();
 
         $counts = ['covered' => 0, 'no_data' => 0, 'skipped' => 0, 'not_expected' => 0, 'provider_error' => 0, 'systemic_error' => 0, 'ignored' => 0];
         $outcomeRows = [];
@@ -82,6 +88,7 @@ class UniversePriceOutcomeService
                 $reason = 'missing_expected_file_evidence';
                 $hasPrice = isset($covered[(int) $stock->id][$date]);
                 $failureStage = null;
+                $priceSourceRevisionSha256 = null;
                 $attempt = (int) ($existing->attempt_count ?? 0);
                 $retryAfter = null;
                 $isIgnored = $ignoredGaps->get($stock->id, collect())->contains(fn ($gap) =>
@@ -96,6 +103,20 @@ class UniversePriceOutcomeService
                 if (! $hasPrice && $stockKnownFrom !== null && $date < $stockKnownFrom) {
                     $outcome = 'not_expected';
                     $reason = 'before_stock_master_record';
+                } elseif (is_array($file) && ($file['status'] ?? null) === 'retry_deferred'
+                    && ($file['failure_stage'] ?? null) === 'identity_validation'
+                    && (int) ($file['identity_conflicts'] ?? 0) > 0) {
+                    // Deferred identity receipts retain the original conflict
+                    // inventory. Treat them with the same strict evidence rules
+                    // as the original identity_conflict result below.
+                    [$outcome, $failureStage, $reason, $attempt, $retryAfter] = $this->identityConflictOutcome(
+                        $file, (int) $stock->id, $hasPrice, $attempt, $existing,
+                        $coveredPriceSha[(int) $stock->id][$date] ?? null,
+                        $stockIdsByExchange[$stock->exchange] ?? [],
+                    );
+                    if ($outcome === 'covered' && $reason === 'price_present_with_prior_valid_receipt') {
+                        $priceSourceRevisionSha256 = $existing->price_source_revision_sha256;
+                    }
                 } elseif (is_array($file) && in_array($file['status'] ?? null, ['failed', 'retry_deferred'], true)) {
                     $failureStage = (string) ($file['failure_stage'] ?? 'exchange_fetch');
                     $outcome = $failureStage === 'exchange_fetch' ? 'provider_error' : 'systemic_error';
@@ -108,19 +129,13 @@ class UniversePriceOutcomeService
                         $reason = 'invalid_retry_after';
                     }
                 } elseif (is_array($file) && ($file['status'] ?? null) === 'identity_conflict') {
-                    $outcome = 'systemic_error';
-                    $failureStage = 'identity_validation';
-                    $exactConflict = collect($file['identity_conflict_samples'] ?? [])->contains(
-                        fn ($sample) => is_array($sample) && (int) ($sample['stock_id'] ?? 0) === (int) $stock->id,
+                    [$outcome, $failureStage, $reason, $attempt, $retryAfter] = $this->identityConflictOutcome(
+                        $file, (int) $stock->id, $hasPrice, $attempt, $existing,
+                        $coveredPriceSha[(int) $stock->id][$date] ?? null,
+                        $stockIdsByExchange[$stock->exchange] ?? [],
                     );
-                    // The file-level failure affects availability, but only an
-                    // exact sample proves this stock had an identity conflict.
-                    $reason = $exactConflict ? 'identity_conflict' : 'source_file_identity_conflict';
-                    $attempt = max($attempt, (int) ($file['retry_attempt'] ?? 1));
-                    [$retryAfter, $validRetryAfter] = $this->sqlRetryTimestamp($file['retry_after'] ?? null);
-                    if (! $validRetryAfter) {
-                        $failureStage = 'receipt_validation';
-                        $reason = 'invalid_retry_after';
+                    if ($outcome === 'covered' && $reason === 'price_present_with_prior_valid_receipt') {
+                        $priceSourceRevisionSha256 = $existing->price_source_revision_sha256;
                     }
                 } elseif ($hasPrice) {
                     $outcome = 'covered';
@@ -132,6 +147,13 @@ class UniversePriceOutcomeService
                     && isset($file['coverage_hash'], $file['source_revision_sha256'])) {
                     $outcome = 'no_data';
                     $reason = 'absent_from_validated_exchange_file';
+                }
+
+                if ($outcome === 'covered' && $priceSourceRevisionSha256 === null
+                    && is_array($file) && in_array($file['status'] ?? null, ['applied', 'receipt_cached'], true)
+                    && ($coveredSource[(int) $stock->id][$date] ?? null) === strtolower((string) $stock->exchange).'_bhavcopy'
+                    && $this->isSha256($file['source_revision_sha256'] ?? null)) {
+                    $priceSourceRevisionSha256 = $file['source_revision_sha256'];
                 }
 
                 // Replaying an already observed date never advances the miss streak.
@@ -175,6 +197,8 @@ class UniversePriceOutcomeService
                     'error_summary' => isset($file['error']) ? substr((string) $file['error'], 0, 500) : null,
                     'attempt_count' => $attempt, 'retry_after' => $retryAfter,
                     'source_revision_sha256' => $file['source_revision_sha256'] ?? null,
+                    'price_source_revision_sha256' => $priceSourceRevisionSha256,
+                    'price_row_sha256' => $coveredPriceSha[(int) $stock->id][$date] ?? null,
                     'resolved_by_source' => $outcome === 'covered'
                         ? ($coveredSource[(int) $stock->id][$date] ?? null)
                         : null,
@@ -198,7 +222,7 @@ class UniversePriceOutcomeService
         foreach (array_chunk($outcomeRows, 500) as $chunk) {
             DB::table('portfolio_universe_price_session_outcomes')->upsert($chunk, ['stock_id', 'session_date'], [
                 'exchange', 'outcome', 'price_present', 'reason', 'failure_stage', 'error_summary', 'attempt_count', 'retry_after',
-                'source_revision_sha256', 'resolved_by_source', 'run_id', 'observed_at', 'updated_at',
+                'source_revision_sha256', 'price_source_revision_sha256', 'resolved_by_source', 'price_row_sha256', 'run_id', 'observed_at', 'updated_at',
             ]);
         }
         foreach (array_chunk($stateRows, 500) as $chunk) {
@@ -278,6 +302,107 @@ class UniversePriceOutcomeService
         } catch (\Throwable) {
             return [null, false];
         }
+    }
+
+    /**
+     * Classify a stock against a failed identity receipt only when its bounded
+     * sample inventory is complete and tied to valid source and coverage hashes.
+     * Price presence alone cannot repair an incomplete or legacy receipt.
+     *
+     * @return array{0:string,1:?string,2:string,3:int,4:?string}
+    */
+    private function identityConflictOutcome(array $file, int $stockId, bool $hasPrice, int $attempt, ?object $existing,
+        ?string $currentPriceSha, array $exchangeStockIds): array
+    {
+        $receiptAttempt = $file['retry_attempt'] ?? null;
+        if (is_int($receiptAttempt) || (is_string($receiptAttempt) && ctype_digit($receiptAttempt))) {
+            $attempt = max($attempt, (int) $receiptAttempt);
+        }
+        [$retryAfter, $validRetryAfter] = $this->sqlRetryTimestamp($file['retry_after'] ?? null);
+        if (! $validRetryAfter) {
+            return ['systemic_error', 'receipt_validation', 'invalid_retry_after', $attempt, null];
+        }
+
+        $samples = $file['identity_conflict_samples'] ?? null;
+        $count = $file['identity_conflicts'] ?? null;
+        $complete = is_int($count) && $count > 0
+            && is_array($samples) && array_is_list($samples) && count($samples) === $count
+            && ($file['identity_conflict_samples_truncated'] ?? null) === false
+            && $this->isSha256($file['source_revision_sha256'] ?? null)
+            && $this->isSha256($file['coverage_hash'] ?? null);
+        $sampleIds = [];
+        if ($complete) {
+            foreach ($samples as $sample) {
+                if (! is_array($sample) || ! is_int($sample['stock_id'] ?? null) || $sample['stock_id'] <= 0
+                    || ! isset($exchangeStockIds[$sample['stock_id']])
+                    || ! is_string($sample['reason'] ?? null) || trim($sample['reason']) === '') {
+                    $complete = false;
+                    break;
+                }
+                if (isset($sampleIds[$sample['stock_id']])) {
+                    $complete = false;
+                    break;
+                }
+                $sampleIds[$sample['stock_id']] = true;
+            }
+        }
+
+        if ($complete && isset($sampleIds[$stockId])) {
+            return ['systemic_error', 'identity_validation', 'identity_conflict', $attempt, $retryAfter];
+        }
+        if ($complete && $hasPrice && $this->hasPriorValidReceipt($existing, $file, $currentPriceSha)) {
+            return ['covered', null, 'price_present_with_prior_valid_receipt', $attempt, $retryAfter];
+        }
+
+        return ['systemic_error', 'identity_validation', 'source_file_identity_conflict', $attempt, $retryAfter];
+    }
+
+    private function isSha256(mixed $value): bool
+    {
+        return is_string($value) && preg_match('/^[a-f0-9]{64}$/i', $value) === 1;
+    }
+
+    /**
+     * A physical row is trusted here only when this stock/session already had
+     * a successful receipt outcome and its recorded provider still matches the
+     * exact current row. A failed source receipt cannot establish trust itself.
+     */
+    private function hasPriorValidReceipt(?object $prior, array $file, ?string $currentPriceSha): bool
+    {
+        if ($prior === null || $prior->outcome !== 'covered' || ! (bool) $prior->price_present
+            || $prior->exchange !== ($file['exchange'] ?? null)
+            || ! in_array($prior->reason, [null, 'price_present_with_prior_valid_receipt'], true)
+            || $prior->failure_stage !== null
+            || ! $this->isSha256($prior->source_revision_sha256 ?? null)
+            || ! $this->isSha256($prior->price_source_revision_sha256 ?? null)
+            || ! $this->isSha256($prior->price_row_sha256 ?? null)
+            || $currentPriceSha === null || ! hash_equals($prior->price_row_sha256, $currentPriceSha)
+            || ! is_string($prior->resolved_by_source)
+            || $prior->resolved_by_source !== strtolower((string) ($file['exchange'] ?? '')).'_bhavcopy') {
+            return false;
+        }
+        return true;
+    }
+
+    private function priceRowSha256(StockPrice $price, string $sessionDate): string
+    {
+        $attributes = $price->getAttributes();
+        $trustedFields = [
+            'id' => (int) $price->id,
+            'stock_id' => (int) $price->stock_id,
+            'price_date' => $sessionDate,
+            'open_price' => $attributes['open_price'] ?? null,
+            'high_price' => $attributes['high_price'] ?? null,
+            'low_price' => $attributes['low_price'] ?? null,
+            'close_price' => $attributes['close_price'] ?? null,
+            'adjusted_close_price' => $attributes['adjusted_close_price'] ?? null,
+            'volume' => $attributes['volume'] ?? null,
+            'provider_source' => $attributes['provider_source'] ?? null,
+            'data_source' => $attributes['data_source'] ?? null,
+            'created_at' => $attributes['created_at'] ?? null,
+        ];
+
+        return hash('sha256', json_encode($trustedFields, JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
     }
 
     /** An actionable collapse requires two consecutive sessions after a stable baseline. */

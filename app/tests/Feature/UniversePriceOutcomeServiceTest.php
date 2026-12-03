@@ -10,6 +10,7 @@ use Carbon\Carbon;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Schema;
 use Tests\TestCase;
 
 class UniversePriceOutcomeServiceTest extends TestCase
@@ -56,6 +57,33 @@ class UniversePriceOutcomeServiceTest extends TestCase
             ];
         }
         return [['expected_files' => $expected, 'files' => $files], $dates];
+    }
+
+    private function priceRowFingerprint(StockPrice $price, string $sessionDate): string
+    {
+        $price = StockPrice::query()->findOrFail($price->id);
+        $attributes = $price->getAttributes();
+        return hash('sha256', json_encode([
+            'id' => (int) $price->id,
+            'stock_id' => (int) $price->stock_id,
+            'price_date' => $sessionDate,
+            'open_price' => $attributes['open_price'] ?? null,
+            'high_price' => $attributes['high_price'] ?? null,
+            'low_price' => $attributes['low_price'] ?? null,
+            'close_price' => $attributes['close_price'] ?? null,
+            'adjusted_close_price' => $attributes['adjusted_close_price'] ?? null,
+            'volume' => $attributes['volume'] ?? null,
+            'provider_source' => $attributes['provider_source'] ?? null,
+            'data_source' => $attributes['data_source'] ?? null,
+            'created_at' => $attributes['created_at'] ?? null,
+        ], JSON_THROW_ON_ERROR | JSON_UNESCAPED_SLASHES));
+    }
+
+    private function coverageHash(array $stockIds): string
+    {
+        $stockIds = array_values(array_unique(array_map('intval', $stockIds)));
+        sort($stockIds, SORT_NUMERIC);
+        return hash('sha256', implode(',', $stockIds));
     }
 
     public function test_valid_file_absence_is_deduplicated_no_data_and_temporary_skip_reprobes(): void
@@ -172,6 +200,350 @@ class UniversePriceOutcomeServiceTest extends TestCase
             'price_present' => true, 'failure_stage' => 'identity_validation',
             'source_revision_sha256' => hash('sha256', 'conflicted-source'),
         ]);
+    }
+
+    public function test_identity_conflict_only_blocks_exact_stock_and_never_turns_unknown_absence_into_no_data(): void
+    {
+        $conflicted = $this->stock('CONFLICTED');
+        $covered = $this->stock('COVERED');
+        $unknown = $this->stock('UNKNOWN');
+        $date = '2026-10-26';
+        $coveredPrice = null;
+        foreach ([$conflicted, $covered] as $stock) {
+            $price = StockPrice::query()->create([
+                'stock_id' => $stock->id, 'price_date' => $date, 'open_price' => 10, 'high_price' => 11,
+                'low_price' => 9, 'close_price' => 10, 'adjusted_close_price' => 10,
+                'volume' => 100, 'provider_source' => 'nse_bhavcopy', 'data_source' => 'nse_bhavcopy',
+            ]);
+            if ($stock->is($covered)) $coveredPrice = $price;
+        }
+        $priorSourceDigest = hash('sha256', 'prior-validated-bhavcopy');
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => $date]],
+            'files' => [[
+                'exchange' => 'NSE', 'date' => $date, 'status' => 'applied',
+                'source_revision_sha256' => $priorSourceDigest,
+            ]],
+        ]], collect([$conflicted, $covered]), 'prior-valid-receipt');
+        $sourceDigest = hash('sha256', 'synthetic-conflicted-bhavcopy');
+
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => $date]],
+            'files' => [[
+                'exchange' => 'NSE', 'date' => $date, 'status' => 'identity_conflict',
+                'failure_stage' => 'identity_validation', 'retry_attempt' => 2,
+                'retry_after' => '2026-10-26T20:00:00+05:30', 'source_revision_sha256' => $sourceDigest,
+                'coverage_hash' => $this->coverageHash([$conflicted->id, $covered->id]),
+                'identity_conflicts' => 1,
+                'identity_conflict_samples' => [['stock_id' => $conflicted->id, 'reason' => 'ambiguous_identity']],
+                'identity_conflict_samples_truncated' => false,
+            ]],
+        ]], collect([$conflicted, $covered, $unknown]), 'synthetic-partial-identity-conflict');
+
+        $this->assertDatabaseHas('portfolio_universe_price_session_outcomes', [
+            'stock_id' => $conflicted->id, 'session_date' => $date, 'outcome' => 'systemic_error',
+            'price_present' => true, 'failure_stage' => 'identity_validation', 'reason' => 'identity_conflict',
+            'source_revision_sha256' => $sourceDigest,
+        ]);
+        $this->assertDatabaseHas('portfolio_universe_price_session_outcomes', [
+            'stock_id' => $covered->id, 'session_date' => $date, 'outcome' => 'covered',
+            'price_present' => true, 'failure_stage' => null,
+            'reason' => 'price_present_with_prior_valid_receipt',
+            'source_revision_sha256' => $sourceDigest,
+            'price_source_revision_sha256' => $priorSourceDigest,
+            'price_row_sha256' => $this->priceRowFingerprint($coveredPrice, $date),
+        ]);
+        $this->assertDatabaseHas('portfolio_universe_price_session_outcomes', [
+            'stock_id' => $unknown->id, 'session_date' => $date, 'outcome' => 'systemic_error',
+            'price_present' => false, 'failure_stage' => 'identity_validation',
+            'reason' => 'source_file_identity_conflict', 'source_revision_sha256' => $sourceDigest,
+        ]);
+        $this->assertDatabaseMissing('portfolio_universe_price_session_outcomes', [
+            'stock_id' => $unknown->id, 'session_date' => $date, 'outcome' => 'no_data',
+        ]);
+
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => $date]],
+            'files' => [[
+                'exchange' => 'NSE', 'date' => $date, 'status' => 'retry_deferred',
+                'failure_stage' => 'identity_validation', 'retry_attempt' => 3,
+                'retry_after' => '2026-10-30T20:00:00+05:30', 'source_revision_sha256' => $sourceDigest,
+                'coverage_hash' => $this->coverageHash([$conflicted->id, $covered->id]),
+                'identity_conflicts' => 1,
+                'identity_conflict_samples' => [['stock_id' => $conflicted->id, 'reason' => 'ambiguous_identity']],
+                'identity_conflict_samples_truncated' => false,
+            ]],
+        ]], collect([$conflicted, $covered, $unknown]), 'same-identity-conflict-deferred-again');
+        $this->assertDatabaseHas('portfolio_universe_price_session_outcomes', [
+            'stock_id' => $covered->id, 'session_date' => $date, 'outcome' => 'covered',
+            'reason' => 'price_present_with_prior_valid_receipt',
+            'price_source_revision_sha256' => $priorSourceDigest,
+            'price_row_sha256' => $this->priceRowFingerprint($coveredPrice, $date),
+        ]);
+
+        $unreceipted = $this->stock('UNRECEIPTED');
+        StockPrice::query()->create([
+            'stock_id' => $unreceipted->id, 'price_date' => $date, 'open_price' => 10, 'high_price' => 11,
+            'low_price' => 9, 'close_price' => 10, 'adjusted_close_price' => 10,
+            'volume' => 100, 'provider_source' => 'nse_bhavcopy', 'data_source' => 'nse_bhavcopy',
+        ]);
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => $date]],
+            'files' => [[
+                'exchange' => 'NSE', 'date' => $date, 'status' => 'applied',
+                'source_revision_sha256' => $priorSourceDigest,
+            ]],
+        ]], collect([$unreceipted]), 'prior-receipt-before-source-mismatch');
+        StockPrice::query()->where('stock_id', $unreceipted->id)->whereDate('price_date', $date)
+            ->update(['provider_source' => 'yahoo', 'data_source' => 'yahoo']);
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => $date]],
+            'files' => [[
+                'exchange' => 'NSE', 'date' => $date, 'status' => 'identity_conflict',
+                'failure_stage' => 'identity_validation', 'retry_attempt' => 2,
+                'retry_after' => '2026-10-26T20:00:00+05:30', 'source_revision_sha256' => $sourceDigest,
+                'coverage_hash' => $this->coverageHash([$unreceipted->id, $conflicted->id, $covered->id]),
+                'identity_conflicts' => 1,
+                'identity_conflict_samples' => [['stock_id' => $conflicted->id, 'reason' => 'ambiguous_identity']],
+                'identity_conflict_samples_truncated' => false,
+            ]],
+        ]], collect([$unreceipted, $conflicted, $covered]), 'unreceipted-price-conflict');
+        $this->assertDatabaseHas('portfolio_universe_price_session_outcomes', [
+            'stock_id' => $unreceipted->id, 'session_date' => $date, 'outcome' => 'systemic_error',
+            'price_present' => true, 'failure_stage' => 'identity_validation',
+            'reason' => 'source_file_identity_conflict',
+        ]);
+
+        $truncated = $this->stock('TRUNCATED');
+        StockPrice::query()->create([
+            'stock_id' => $truncated->id, 'price_date' => '2026-10-27', 'open_price' => 10, 'high_price' => 11,
+            'low_price' => 9, 'close_price' => 10, 'adjusted_close_price' => 10,
+            'volume' => 100, 'provider_source' => 'nse', 'data_source' => 'nse',
+        ]);
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => '2026-10-27']],
+            'files' => [[
+                'exchange' => 'NSE', 'date' => '2026-10-27', 'status' => 'identity_conflict',
+                'failure_stage' => 'identity_validation', 'source_revision_sha256' => $sourceDigest,
+                'coverage_hash' => $this->coverageHash([$truncated->id]), 'identity_conflicts' => 1,
+                'identity_conflict_samples' => [['stock_id' => $conflicted->id, 'reason' => 'ambiguous_identity']],
+                'identity_conflict_samples_truncated' => true,
+            ]],
+        ]], collect([$truncated]), 'synthetic-truncated-identity-evidence');
+        $this->assertDatabaseHas('portfolio_universe_price_session_outcomes', [
+            'stock_id' => $truncated->id, 'session_date' => '2026-10-27', 'outcome' => 'systemic_error',
+            'price_present' => true, 'failure_stage' => 'identity_validation',
+            'reason' => 'source_file_identity_conflict', 'source_revision_sha256' => $sourceDigest,
+        ]);
+    }
+
+    public function test_legacy_covered_outcome_without_digest_and_row_fingerprint_stays_fail_closed(): void
+    {
+        $stock = $this->stock('LEGACY_COVERED');
+        $other = $this->stock('CONFLICTED');
+        $date = '2026-11-12';
+        StockPrice::query()->create([
+            'stock_id' => $stock->id, 'price_date' => $date, 'open_price' => 10, 'high_price' => 11,
+            'low_price' => 9, 'close_price' => 10, 'adjusted_close_price' => 10,
+            'volume' => 100, 'provider_source' => 'nse_bhavcopy', 'data_source' => 'nse_bhavcopy',
+        ]);
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => $date]],
+            'files' => [[
+                'exchange' => 'NSE', 'date' => $date, 'status' => 'applied',
+                'source_revision_sha256' => hash('sha256', 'legacy-source'),
+            ]],
+        ]], collect([$stock]), 'legacy-covered-receipt');
+        DB::table('portfolio_universe_price_session_outcomes')->where('stock_id', $stock->id)
+            ->where('session_date', $date)->update([
+                'price_source_revision_sha256' => null, 'price_row_sha256' => null,
+            ]);
+
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => $date]],
+            'files' => [[
+                'exchange' => 'NSE', 'date' => $date, 'status' => 'retry_deferred',
+                'failure_stage' => 'identity_validation', 'identity_conflicts' => 1,
+                'identity_conflict_samples' => [['stock_id' => $other->id, 'reason' => 'ambiguous_identity']],
+                'identity_conflict_samples_truncated' => false,
+                'source_revision_sha256' => hash('sha256', 'conflicted-source'),
+                'coverage_hash' => $this->coverageHash([$stock->id]), 'retry_attempt' => 2,
+                'retry_after' => '2026-11-12T20:00:00+05:30',
+            ]],
+        ]], collect([$stock, $other]), 'legacy-receipt-conflict-retry');
+
+        $this->assertDatabaseHas('portfolio_universe_price_session_outcomes', [
+            'stock_id' => $stock->id, 'session_date' => $date, 'outcome' => 'systemic_error',
+            'price_present' => true, 'failure_stage' => 'identity_validation',
+            'reason' => 'source_file_identity_conflict',
+        ]);
+    }
+
+    public function test_cached_price_does_not_override_incomplete_conflict_evidence_and_bad_retry(): void
+    {
+        $date = '2026-10-28';
+        $target = $this->stock('CACHED');
+        $other = $this->stock('OTHER_CONFLICT');
+        $otherId = $other->id;
+        $valid = [
+            'exchange' => 'NSE', 'date' => $date, 'status' => 'identity_conflict',
+            'failure_stage' => 'identity_validation', 'identity_conflicts' => 1,
+            'identity_conflict_samples' => [['stock_id' => $otherId, 'reason' => 'ambiguous_identity']],
+            'identity_conflict_samples_truncated' => false,
+            'source_revision_sha256' => hash('sha256', 'source'), 'coverage_hash' => $this->coverageHash([$target->id]),
+            'retry_attempt' => 2, 'retry_after' => '2026-10-28T20:00:00+05:30',
+        ];
+        $invalidInventories = [
+            'missing samples' => array_replace($valid, ['identity_conflict_samples' => null]),
+            'missing conflict count' => array_replace($valid, ['identity_conflicts' => null]),
+            'count mismatch' => array_replace($valid, ['identity_conflicts' => 2]),
+            'duplicate ids' => array_replace($valid, ['identity_conflict_samples' => [
+                ['stock_id' => $otherId, 'reason' => 'ambiguous_identity'],
+                ['stock_id' => $otherId, 'reason' => 'ambiguous_identity'],
+            ], 'identity_conflicts' => 2]),
+            'malformed exact id' => array_replace($valid, ['identity_conflict_samples' => [
+                ['stock_id' => (string) $target->id, 'reason' => 'ambiguous_identity'],
+            ]]),
+            'sample outside expected exchange' => array_replace($valid, ['identity_conflict_samples' => [
+                ['stock_id' => 999999999, 'reason' => 'ambiguous_identity'],
+            ]]),
+            'missing revision proof' => array_replace($valid, ['source_revision_sha256' => null]),
+            'missing coverage proof' => array_replace($valid, ['coverage_hash' => null]),
+            'malformed coverage proof' => array_replace($valid, ['coverage_hash' => 'legacy']),
+            'legacy truncation flag' => array_replace($valid, ['identity_conflict_samples_truncated' => null]),
+        ];
+
+        foreach ($invalidInventories as $case => $file) {
+            $offset = array_search($case, array_keys($invalidInventories), true);
+            $session = Carbon::parse($date)->addDays($offset)->toDateString();
+            StockPrice::query()->create([
+                'stock_id' => $target->id, 'price_date' => $session, 'open_price' => 10, 'high_price' => 11,
+                'low_price' => 9, 'close_price' => 10, 'adjusted_close_price' => 10,
+                'volume' => 100, 'provider_source' => 'nse', 'data_source' => 'nse',
+            ]);
+            $file['date'] = $session;
+            app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+                'expected_files' => [['exchange' => 'NSE', 'date' => $session]], 'files' => [$file],
+            ]], collect([$target, $other]), 'incomplete-evidence-'.$case);
+            $this->assertDatabaseHas('portfolio_universe_price_session_outcomes', [
+                'stock_id' => $target->id, 'session_date' => $session, 'outcome' => 'systemic_error',
+                'price_present' => true, 'failure_stage' => 'identity_validation',
+                'reason' => 'source_file_identity_conflict',
+            ]);
+        }
+
+        $badRetry = $valid;
+        $badRetry['date'] = '2026-11-09';
+        $badRetry['identity_conflict_samples'] = [['stock_id' => $target->id, 'reason' => 'ambiguous_identity']];
+        $badRetry['retry_after'] = 'not-a-timestamp';
+        StockPrice::query()->create([
+            'stock_id' => $target->id, 'price_date' => $badRetry['date'], 'open_price' => 10, 'high_price' => 11,
+            'low_price' => 9, 'close_price' => 10, 'adjusted_close_price' => 10,
+            'volume' => 100, 'provider_source' => 'nse', 'data_source' => 'nse',
+        ]);
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => $badRetry['date']]], 'files' => [$badRetry],
+        ]], collect([$target, $other]), 'bad-retry-with-exact-conflict');
+        $this->assertDatabaseHas('portfolio_universe_price_session_outcomes', [
+            'stock_id' => $target->id, 'session_date' => '2026-11-09', 'outcome' => 'systemic_error',
+            'price_present' => true, 'failure_stage' => 'receipt_validation', 'reason' => 'invalid_retry_after',
+        ]);
+    }
+
+    public function test_same_source_price_overwrite_invalidates_the_prior_receipt_trust_fingerprint(): void
+    {
+        $stock = $this->stock('OVERWRITTEN');
+        $other = $this->stock('OTHER');
+        $date = '2026-11-10';
+        StockPrice::query()->create([
+            'stock_id' => $stock->id, 'price_date' => $date, 'open_price' => 10, 'high_price' => 11,
+            'low_price' => 9, 'close_price' => 10, 'adjusted_close_price' => 10,
+            'volume' => 100, 'provider_source' => 'nse_bhavcopy', 'data_source' => 'nse_bhavcopy',
+        ]);
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => $date]],
+            'files' => [[
+                'exchange' => 'NSE', 'date' => $date, 'status' => 'applied',
+                'source_revision_sha256' => hash('sha256', 'prior-source'),
+            ]],
+        ]], collect([$stock]), 'prior-exact-row-receipt');
+        StockPrice::query()->where('stock_id', $stock->id)->whereDate('price_date', $date)
+            ->update(['close_price' => 10.5]);
+
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => $date]],
+            'files' => [[
+                'exchange' => 'NSE', 'date' => $date, 'status' => 'identity_conflict',
+                'failure_stage' => 'identity_validation', 'retry_attempt' => 2,
+                'retry_after' => '2026-11-10T20:00:00+05:30',
+                'source_revision_sha256' => hash('sha256', 'conflict-source'),
+                'coverage_hash' => $this->coverageHash([$stock->id]),
+                'identity_conflicts' => 1,
+                'identity_conflict_samples' => [['stock_id' => $other->id, 'reason' => 'ambiguous_identity']],
+                'identity_conflict_samples_truncated' => false,
+            ]],
+        ]], collect([$stock, $other]), 'same-source-overwrite-after-receipt');
+
+        $this->assertDatabaseHas('portfolio_universe_price_session_outcomes', [
+            'stock_id' => $stock->id, 'session_date' => $date, 'outcome' => 'systemic_error',
+            'price_present' => true, 'failure_stage' => 'identity_validation',
+            'reason' => 'source_file_identity_conflict',
+        ]);
+    }
+
+    public function test_manual_price_is_not_attributed_to_a_valid_exchange_receipt(): void
+    {
+        $stock = $this->stock('MANUAL_PRICE');
+        $date = '2026-11-11';
+        StockPrice::query()->create([
+            'stock_id' => $stock->id, 'price_date' => $date, 'open_price' => 10, 'high_price' => 11,
+            'low_price' => 9, 'close_price' => 10, 'adjusted_close_price' => 10,
+            'volume' => 100, 'provider_source' => 'manual', 'data_source' => 'manual',
+        ]);
+
+        app(UniversePriceOutcomeService::class)->recordRun(['bulk' => [
+            'expected_files' => [['exchange' => 'NSE', 'date' => $date]],
+            'files' => [[
+                'exchange' => 'NSE', 'date' => $date, 'status' => 'applied',
+                'source_revision_sha256' => hash('sha256', 'validated-exchange-source'),
+            ]],
+        ]], collect([$stock]), 'manual-price-with-valid-source-file');
+
+        $outcome = DB::table('portfolio_universe_price_session_outcomes')
+            ->where('stock_id', $stock->id)->where('session_date', $date)->first();
+        $this->assertSame('covered', $outcome->outcome);
+        $this->assertSame('manual', $outcome->resolved_by_source);
+        $this->assertNull($outcome->price_source_revision_sha256);
+    }
+
+    public function test_provenance_migration_upgrade_and_rollback_are_repeatable(): void
+    {
+        $table = 'portfolio_universe_price_session_outcomes';
+        $rowFingerprint = 'price_row_sha256';
+        $receiptFingerprint = 'price_source_revision_sha256';
+        $this->assertTrue(Schema::hasTable($table));
+        $this->assertTrue(Schema::hasColumn($table, $rowFingerprint));
+        $this->assertTrue(Schema::hasColumn($table, $receiptFingerprint));
+
+        Schema::table($table, function ($blueprint) use ($rowFingerprint, $receiptFingerprint): void {
+            $blueprint->dropColumn([$rowFingerprint, $receiptFingerprint]);
+        });
+        $migration = require database_path('migrations/2026_12_02_150000_add_price_provenance_to_universe_price_outcomes.php');
+
+        $migration->up();
+        $migration->up();
+        $this->assertTrue(Schema::hasColumn($table, $rowFingerprint));
+        $this->assertTrue(Schema::hasColumn($table, $receiptFingerprint));
+
+        $migration->down();
+        $this->assertFalse(Schema::hasColumn($table, $rowFingerprint));
+        $this->assertFalse(Schema::hasColumn($table, $receiptFingerprint));
+        $migration->down();
+
+        // Leave the RefreshDatabase schema intact for following feature tests.
+        $migration->up();
+        $this->assertTrue(Schema::hasColumn($table, $rowFingerprint));
+        $this->assertTrue(Schema::hasColumn($table, $receiptFingerprint));
     }
 
     public function test_legacy_iso_retry_instant_is_persisted_as_utc_and_malformed_value_fails_closed(): void
