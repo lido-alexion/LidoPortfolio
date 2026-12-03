@@ -117,9 +117,10 @@ export default function GoogleIdentitySettings() {
             } });
             if (!button.current) return;
             button.current.innerHTML = '';
-            // Use Google's compact supported width so the genuine GIS control
-            // and Cancel remain together in the narrow profile card.
-            window.google.accounts.id.renderButton(button.current, { theme: 'outline', size: 'medium', width: 120, text: 'continue_with' });
+            // GIS treats width as a minimum; its localized standard button can
+            // render wider. Request a 200px minimum and let the
+            // provider wrapper size to the rendered iframe.
+            window.google.accounts.id.renderButton(button.current, { theme: 'outline', size: 'medium', width: 200, text: 'continue_with' });
         } catch (error) {
             if (id !== attempt.current) return;
             setMessage(error?.response?.data?.message || error?.message || 'Google sign-in could not be started.');
@@ -157,7 +158,7 @@ export default function GoogleIdentitySettings() {
     const unlinkDisabledReason = password.length >= 8 ? '' : 'Enter at least 8 characters to enable Unlink Google.';
 
     return <section className="card mt-3 google-identity-settings" aria-label="Google sign-in settings">
-        <div className="card-header"><h2 className="h6 mb-0">{identity.linked && <span className="text-success me-2" aria-label="Linked">✓</span>}Google sign-in</h2></div>
+        <div className="card-header"><h2 className="h6 mb-0 d-flex align-items-center">{identity.linked && <span className="google-identity-linked-indicator me-2" role="img" aria-label="Linked"><svg aria-hidden="true" viewBox="0 0 16 16" focusable="false"><path d="m3.25 8.1 3.05 3.05 6.45-6.45" /></svg></span>}Google sign-in</h2></div>
         <div className="card-body d-grid gap-2">
             <p className="small mb-0">{identity.linked ? `Linked account: ${identity.email}` : 'Link your existing Google account to sign in to StoX.'}</p>
             {!identity.linked && mode === 'idle' && <button className="btn btn-outline-primary btn-sm justify-self-start" type="button" onClick={() => { setMode('verify'); setMessage(''); }}>Link with Google</button>}
