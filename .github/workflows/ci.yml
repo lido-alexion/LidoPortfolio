@@ -102,6 +102,20 @@ jobs:
           DB_USERNAME: root
           DB_PASSWORD: root
         run: ../scripts/verify-ci.sh --backend
+      - name: Bind PHPUnit evidence to pre-upload backend status
+        id: bind_phpunit_conclusion
+        if: always()
+        env:
+          STOX_PRE_UPLOAD_BACKEND_STATUS: ${{ job.status }}
+        run: python ../scripts/run-ci-phpunit-partitioned.py --bind-preupload-backend-status
+      - name: Upload attempt-bound PHPUnit inventory and result evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phpunit-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stox-phpunit-evidence-${{ github.run_id }}-${{ github.run_attempt }}/artifact-evidence.json
+          if-no-files-found: error
+          retention-days: 14
   frontend:
     name: Frontend tests and production build (Node 22)
     runs-on: ubuntu-latest
