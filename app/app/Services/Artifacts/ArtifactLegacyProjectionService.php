@@ -88,6 +88,12 @@ final class ArtifactLegacyProjectionService
                 unset($definition['exit_strategy']['rules'][$index]['__legacy_unpinned_projection']);
             }
         }
+        // Resolve portable references through the Strategy's immutable dependency
+        // pins before consulting Portfolio-local slugs. Runtime projection may
+        // normalize a portable slug (for example, "clone-quality" to
+        // "clone_quality"), so slug lookup alone is not an identity check.
+        $definition = $this->pinStrategyScreenersToDependencies($profile, $version, $definition, $legacyEligibility, $legacyExit);
+        $sources = is_array($definition['eligibility_sources'] ?? null) ? $definition['eligibility_sources'] : [];
         $strategy = TradingStrategy::query()
             ->where('profile_id', $profile->id)
             ->where('reusable_artifact_id', $binding->artifact_id)
@@ -105,18 +111,28 @@ final class ArtifactLegacyProjectionService
                         continue;
                     }
                     $referenced = Screener::query()->where('profile_id', $profile->id)->find((int) $source['screener_id']);
+                    $portableArtifactSlugMatches = $referenced
+                        && $slug !== ''
+                        && (int) $referenced->reusable_artifact_id > 0
+                        && $slug === (string) $referenced->reusableArtifact?->slug;
                     if (! $referenced
-                        || ($slug !== '' && $slug !== (string) $referenced->slug)
+                        || ($slug !== '' && $slug !== (string) $referenced->slug && ! $portableArtifactSlugMatches)
                         || ($factoryKey !== '' && $factoryKey !== (string) $referenced->factory_key)) {
                         throw new InvalidArgumentException('Strategy Screener reference contains conflicting local and portable identities.');
                     }
                 }
-                $definition['eligibility_sources'] = $this->strategySupport->resolveEligibilitySources($profile, $sources);
+                $resolvedSources = $this->strategySupport->resolveEligibilitySources($profile, $sources);
+                foreach ($resolvedSources as $index => &$resolvedSource) {
+                    if (isset($sources[$index]['screener_version_id'])) {
+                        $resolvedSource['screener_version_id'] = (int) $sources[$index]['screener_version_id'];
+                    }
+                }
+                unset($resolvedSource);
+                $definition['eligibility_sources'] = $resolvedSources;
             }
             $definition = $this->strategyConfiguration->normalizeConfig($definition);
             $this->strategyConfiguration->validateConfig($definition);
         }
-        $definition = $this->pinStrategyScreenersToDependencies($profile, $version, $definition, $legacyEligibility, $legacyExit);
         if (! $strategy) {
             $strategy = TradingStrategy::query()->create([
                 'profile_id' => $profile->id,
@@ -203,7 +219,7 @@ final class ArtifactLegacyProjectionService
             ->whereNotNull('target_artifact_version_id')
             ->with('targetVersion.artifact')
             ->get();
-        $pinSource = function (array $source, bool $legacyOnly) use ($profile, $dependencies): array {
+        $pinSource = function (array $source, bool $legacyOnly, bool $eligibilitySource = false) use ($profile, $dependencies): array {
             $slug = trim((string) ($source['screener_slug'] ?? ''));
             $factoryKey = trim((string) ($source['screener_factory_key'] ?? $source['factory_key'] ?? ''));
             // Preserve the explicit-revision adoption path for pre-artifact
@@ -236,6 +252,27 @@ final class ArtifactLegacyProjectionService
                     && (! $localReference || (int) $localReference->reusable_artifact_id === (int) $target->artifact_id);
             });
             if ($matches->count() !== 1) {
+                if ($eligibilitySource && $localReference) {
+                    throw new InvalidArgumentException('Strategy Screener reference contains conflicting local and portable identities.');
+                }
+                if ($eligibilitySource && $matches->isEmpty()) {
+                    $localIdentity = Screener::query()->where('profile_id', $profile->id)
+                        ->where(function ($query) use ($slug, $factoryKey): void {
+                            if ($slug !== '') {
+                                $query->where('slug', $slug)->orWhere('factory_key', $slug);
+                            }
+                            if ($factoryKey !== '') {
+                                $query->orWhere('factory_key', $factoryKey);
+                            }
+                        })->when($slug === '' && $factoryKey === '', fn ($query) => $query->whereRaw('1 = 0'))
+                        ->exists();
+                    if (! $localIdentity) {
+                        $label = $factoryKey ?: ($slug ?: ('#'.$legacyId));
+                        throw new InvalidArgumentException(
+                            "Cannot resolve Screener reference \"{$label}\" in this portfolio. Import or create the Screener first (strategies never embed Screener definitions)."
+                        );
+                    }
+                }
                 throw new InvalidArgumentException('Strategy Screener reference must resolve to exactly one pinned Screener artifact version.');
             }
             $target = $matches->first()->targetVersion;
@@ -264,7 +301,7 @@ final class ArtifactLegacyProjectionService
                         return $source;
                     }
                     $sourceIndex++;
-                    return $pinSource($source, $legacyOnly);
+                    return $pinSource($source, $legacyOnly, true);
                 },
                 $definition['eligibility_sources'],
             );
