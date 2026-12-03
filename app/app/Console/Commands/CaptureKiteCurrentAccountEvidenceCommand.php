@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\BrokerConnection;
 use App\Services\Broker\KiteCurrentAccountEvidence;
+use App\Services\Broker\KiteCurrentAccountEvidenceFailure;
 use Illuminate\Console\Command;
 use Throwable;
 
@@ -26,8 +27,11 @@ final class CaptureKiteCurrentAccountEvidenceCommand extends Command
             $report['stage'] = 'provider_reads';
             $evidence = $capture->capture($connection);
             $report = ['passed' => true, 'stage' => 'complete', 'read_requests' => 4, ...$evidence];
-        } catch (Throwable) {
-            // Exceptions may include provider bodies or credentials; emit only bounded stage metadata.
+        } catch (Throwable $e) {
+            // Only typed local categories may reach output; exception text is never emitted.
+            $report['reason'] = $e instanceof KiteCurrentAccountEvidenceFailure
+                ? $e->reason
+                : 'unexpected_failure';
         }
         $this->line((string) json_encode($report, JSON_UNESCAPED_SLASHES));
         return $report['passed'] ? self::SUCCESS : self::FAILURE;

@@ -4,7 +4,6 @@ namespace App\Services\Broker;
 
 use App\Models\BrokerConnection;
 use Illuminate\Support\Facades\Http;
-use RuntimeException;
 use Throwable;
 
 /** Direct, read-only Kite observations pinned to one stored broker session. */
@@ -35,7 +34,7 @@ final class KiteCurrentAccountEvidence
             || ! is_string($connection->broker_user_id) || trim($connection->broker_user_id) === ''
             || ! $connection->connected_at || $connection->connected_at->isFuture()
             || ! $connection->expires_at || ! $connection->expires_at->isFuture()) {
-            throw new RuntimeException('session_unavailable');
+            throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::SESSION_UNUSABLE);
         }
         $accountId = $connection->broker_user_id;
         $ownerId = (string) $connection->user_id;
@@ -45,11 +44,11 @@ final class KiteCurrentAccountEvidence
         $expiresAt = $connection->expires_at->copy()->utc()->format('Y-m-d\TH:i:s.u\Z');
         $pinned = $connection->fresh();
         if (! $pinned || ! $this->sameSession($pinned, $ownerId, $connectionId, $accountId, $token, $connectedAt, $expiresAt)) {
-            throw new RuntimeException('session_changed');
+            throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::SESSION_CHANGED);
         }
         $apiKey = trim((string) config('broker.kite.api_key'));
         if ($apiKey === '' || rtrim((string) config('broker.kite.api_base'), '/') !== self::BASE) {
-            throw new RuntimeException('configuration_rejected');
+            throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::CONFIGURATION_REJECTED);
         }
 
         $started = now('UTC');
@@ -61,26 +60,35 @@ final class KiteCurrentAccountEvidence
                     ->withHeaders(['X-Kite-Version' => '3', 'Authorization' => 'token '.$apiKey.':'.$token, 'Accept' => 'application/json'])
                     ->get(self::BASE.$path);
             } catch (Throwable) {
-                throw new RuntimeException('provider_request_failed');
+                throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_REQUEST_FAILED);
             }
             $body = (string) $response->body();
-            if ($response->status() !== 200 || strlen($body) > self::MAX_BODY_BYTES) {
-                throw new RuntimeException('provider_response_rejected');
+            if ($response->status() !== 200) {
+                $reason = in_array($response->status(), [401, 403], true)
+                    ? KiteCurrentAccountEvidenceFailure::PROVIDER_AUTH_REJECTED
+                    : KiteCurrentAccountEvidenceFailure::PROVIDER_STATUS_REJECTED;
+                throw new KiteCurrentAccountEvidenceFailure($reason);
+            }
+            if (strlen($body) > self::MAX_BODY_BYTES) {
+                throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_SHAPE_REJECTED, 'provider_response_rejected');
             }
             try {
                 $json = json_decode($body, false, 32, JSON_THROW_ON_ERROR);
             } catch (Throwable) {
-                throw new RuntimeException('provider_response_malformed');
+                throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_SHAPE_REJECTED, 'provider_response_malformed');
             }
-            if (! $json instanceof \stdClass || ($json->status ?? null) !== 'success' || ! property_exists($json, 'data')) {
-                throw new RuntimeException('provider_response_rejected');
+            if (! $json instanceof \stdClass || ! property_exists($json, 'data')) {
+                throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_SHAPE_REJECTED, 'provider_response_rejected');
+            }
+            if (($json->status ?? null) !== 'success') {
+                throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_STATUS_REJECTED, 'provider_response_rejected');
             }
             $responses[$path] = $json->data;
             if ($path === '/user/profile') {
                 $profile = $json->data;
                 if (! $profile instanceof \stdClass || ! is_string($profile->user_id ?? null)
                     || ! hash_equals($accountId, $profile->user_id)) {
-                    throw new RuntimeException('provider_identity_mismatch');
+                    throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_IDENTITY_MISMATCH);
                 }
             }
         }
@@ -92,12 +100,12 @@ final class KiteCurrentAccountEvidence
             || ! property_exists($positions, 'net') || ! property_exists($positions, 'day')
             || ! $this->validRows($positions->net, ['instrument_token', 'exchange', 'tradingsymbol', 'product', 'quantity'])
             || ! $this->validRows($positions->day, ['instrument_token', 'exchange', 'tradingsymbol', 'product', 'quantity'])) {
-            throw new RuntimeException('provider_shape_rejected');
+            throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_SHAPE_REJECTED);
         }
 
         $current = $connection->fresh();
         if (! $current || ! $this->sameSession($current, $ownerId, $connectionId, $accountId, $token, $connectedAt, $expiresAt)) {
-            throw new RuntimeException('session_changed');
+            throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::SESSION_CHANGED);
         }
 
         // Reconfirm provider identity last, with the exact same token, after the fresh local session read.
@@ -105,12 +113,12 @@ final class KiteCurrentAccountEvidence
         $ended = now('UTC');
         $final = $connection->fresh();
         if (! $final || ! $this->sameSession($final, $ownerId, $connectionId, $accountId, $token, $connectedAt, $expiresAt)) {
-            throw new RuntimeException('session_changed');
+            throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::SESSION_CHANGED);
         }
 
         $durationMs = (int) ceil((hrtime(true) - $monotonicStart) / 1_000_000);
         if ($ended->lt($started) || $durationMs > 35_000 || $started->diffInMilliseconds($ended) > 35_000) {
-            throw new RuntimeException('observation_time_rejected');
+            throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::OBSERVATION_TIME_REJECTED);
         }
 
         $report = [
@@ -168,10 +176,37 @@ final class KiteCurrentAccountEvidence
                 ->withHeaders(['X-Kite-Version' => '3', 'Authorization' => 'token '.$apiKey.':'.$token, 'Accept' => 'application/json'])
                 ->get(self::BASE.'/user/profile');
             $body = (string) $response->body();
-            if ($response->status() !== 200 || strlen($body) > self::MAX_BODY_BYTES) throw new RuntimeException();
-            $json = json_decode($body, false, 32, JSON_THROW_ON_ERROR);
-            if (! $json instanceof \stdClass || ($json->status ?? null) !== 'success' || ! ($json->data ?? null) instanceof \stdClass
-                || ! is_string($json->data->user_id ?? null) || ! hash_equals($accountId, $json->data->user_id)) throw new RuntimeException();
-        } catch (Throwable) { throw new RuntimeException('provider_identity_mismatch'); }
+            if ($response->status() !== 200) {
+                $reason = in_array($response->status(), [401, 403], true)
+                    ? KiteCurrentAccountEvidenceFailure::PROVIDER_AUTH_REJECTED
+                    : KiteCurrentAccountEvidenceFailure::PROVIDER_STATUS_REJECTED;
+                throw new KiteCurrentAccountEvidenceFailure($reason, 'provider_identity_mismatch');
+            }
+            if (strlen($body) > self::MAX_BODY_BYTES) {
+                throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_SHAPE_REJECTED, 'provider_identity_mismatch');
+            }
+            try {
+                $json = json_decode($body, false, 32, JSON_THROW_ON_ERROR);
+            } catch (Throwable) {
+                throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_SHAPE_REJECTED, 'provider_identity_mismatch');
+            }
+            if (! $json instanceof \stdClass || ! property_exists($json, 'data')) {
+                throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_SHAPE_REJECTED, 'provider_identity_mismatch');
+            }
+            if (($json->status ?? null) !== 'success') {
+                throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_STATUS_REJECTED, 'provider_identity_mismatch');
+            }
+            if (! ($json->data ?? null) instanceof \stdClass
+                || ! is_string($json->data->user_id ?? null)) {
+                throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_SHAPE_REJECTED, 'provider_identity_mismatch');
+            }
+            if (! hash_equals($accountId, $json->data->user_id)) {
+                throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_IDENTITY_MISMATCH, 'provider_identity_mismatch');
+            }
+        } catch (KiteCurrentAccountEvidenceFailure $e) {
+            throw $e;
+        } catch (Throwable) {
+            throw new KiteCurrentAccountEvidenceFailure(KiteCurrentAccountEvidenceFailure::PROVIDER_REQUEST_FAILED, 'provider_identity_mismatch');
+        }
     }
 }
