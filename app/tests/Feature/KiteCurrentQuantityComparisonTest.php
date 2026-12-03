@@ -25,7 +25,7 @@ class KiteCurrentQuantityComparisonTest extends TestCase
         Http::preventStrayRequests();
     }
 
-    private function fixture(bool $position = false, string $accountIdentity = 'AB1234', int $brokerQuantity = 2, int $usedQuantity = 0, ?array $brokerRow = null, bool $emptyBrokerHoldings = false, bool $providerError = false, ?array $brokerRows = null): array
+    private function fixture(bool $position = false, string $accountIdentity = 'AB1234', int $brokerQuantity = 2, int $usedQuantity = 0, ?array $brokerRow = null, bool $emptyBrokerHoldings = false, bool $providerError = false, ?array $brokerRows = null, ?int $providerErrorStatus = null): array
     {
         $user = User::factory()->create();
         $profile = PortfolioProfile::query()->create(['user_id' => $user->id, 'name' => 'Synthetic live', 'portfolio_type' => 'live']);
@@ -35,9 +35,9 @@ class KiteCurrentQuantityComparisonTest extends TestCase
         $connection = new BrokerConnection(['user_id' => $user->id, 'provider' => 'kite', 'broker_user_id' => 'AB1234',
             'connected_at' => now(), 'expires_at' => now()->addHour()]);
         $connection->access_token = 'synthetic-token-never-print'; $connection->save();
-        Http::fake(function ($request) use ($position, $accountIdentity, $brokerQuantity, $usedQuantity, $brokerRow, $emptyBrokerHoldings, $providerError, $brokerRows) {
+        Http::fake(function ($request) use ($position, $accountIdentity, $brokerQuantity, $usedQuantity, $brokerRow, $emptyBrokerHoldings, $providerError, $brokerRows, $providerErrorStatus) {
             if ($providerError) {
-                return Http::response(['status' => 'error', 'message' => 'provider-secret-error-payload'], 401);
+                return Http::response(['status' => 'error', 'message' => 'provider-secret-error-payload'], $providerErrorStatus ?? 401);
             }
             return match (parse_url($request->url(), PHP_URL_PATH)) {
                 '/user/profile' => Http::response(['status' => 'success', 'data' => ['user_id' => $accountIdentity]]),
@@ -173,6 +173,19 @@ class KiteCurrentQuantityComparisonTest extends TestCase
         $report = json_decode($output, true, flags: JSON_THROW_ON_ERROR);
         $this->assertSame('provider_capture', $report['stage']);
         $this->assertSame('response_rejected', $report['reason_code']);
+        $this->assertStringNotContainsString('provider-secret-error-payload', $output);
+    }
+
+    public function test_provider_status_diagnostic_preserves_comparator_failure_category(): void
+    {
+        [$user, $profile] = $this->fixture(providerError: true, providerErrorStatus: 503);
+
+        $this->assertSame(1, $this->invokeCommand($user, $profile));
+        $output = Artisan::output();
+        $report = json_decode($output, true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame('provider_capture', $report['stage']);
+        $this->assertSame('response_rejected', $report['reason_code']);
+        $this->assertArrayNotHasKey('counts', $report);
         $this->assertStringNotContainsString('provider-secret-error-payload', $output);
     }
 
