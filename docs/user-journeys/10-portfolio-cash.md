@@ -25,9 +25,9 @@ These workflows preserve the accepted [portfolio and cash contract](../current/p
 - Warning: Paper simulation is simulated evidence, not a live order or proof of live execution. Copy holdings is explicit; source ownership and accounting remain intact.
 
 1. Open `/portfolios`, locate the source and choose Clone as Paper.
-2. Review Paper name, positive Simulated cash, Fill price and Copy holdings. Cancel abandons the form without cloning.
+2. Review Paper name, positive Simulated cash, Fill price and Copy holdings. Optionally choose Start paused; this creates the Paper portfolio already paused, with no active processing interval. Cancel abandons the form without cloning.
 3. Choose Clone. A failed request leaves the draft available for correction or retry.
-4. Confirm a separate PAPER portfolio with the chosen name; the original LIVE portfolio remains present.
+4. Confirm a separate PAPER portfolio with the chosen name and selected initial state; the original LIVE portfolio remains present and unchanged.
 5. Pause simulation and confirm its action changes to Resume simulation only after success. Retry a rejected pause while the previous state remains visible.
 6. Resume simulation and verify the active simulation state after reload. Its worker follows effective-session checkpoints and must never submit a live broker order.
 

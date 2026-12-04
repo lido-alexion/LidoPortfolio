@@ -65,7 +65,9 @@ Paper simulation can create normal Paper-profile transactions, holdings, cash ch
 
 ## 8. Clone-As-Paper
 
-`POST /api/portfolios/{portfolio}/clone-as-paper` calls `PortfolioCloneService::cloneAsPaper`. It creates a new Paper profile, deposits independent starting simulated cash, records `clone_as_paper` provenance and source profile identity, optionally copies positive holdings as independent opening holdings, and copies active artifact binding revisions with `clone_as_paper` action.
+`POST /api/portfolios/{portfolio}/clone-as-paper` calls `PortfolioCloneService::cloneAsPaper`. Its existing required body remains `name`, `copy_holdings`, `starting_cash` and `simulation_price_method`. The PO-approved V6 amendment adds optional boolean `initially_paused` (default `false`). It creates a new Paper profile, deposits independent starting simulated cash, records `clone_as_paper` provenance and source profile identity, optionally copies positive holdings as independent opening holdings, and copies active artifact binding revisions with `clone_as_paper` action.
+
+When omitted or false, the committed profile starts active, preserving existing API behavior. When true, the initial `paused` state is written when the profile is first inserted within the same transaction as all clone data. No active state is committed and an immediate processor attempt after commit returns `paused` without advancing a checkpoint. The 201 response remains `{ "data": <portfolio> }` and includes `simulation_state` and `simulation_evidence.initial_simulation_state`. Ownership checks, source immutability, independent holdings, exact dependency pins, disabled cloned Screener schedules/Telegram delivery, and no historical trade/performance copy or source synchronization are unchanged.
 
 The source’s transactions are not copied; the current feature test verifies the clone begins with zero transactions. Later source holding changes do not change the Paper holding. Paper profile state is independently mutable and the source route remains ownership-scoped.
 

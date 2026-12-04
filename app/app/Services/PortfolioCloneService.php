@@ -30,14 +30,18 @@ class PortfolioCloneService
         bool $copyHoldings,
         float $startingCash,
         string $priceMethod,
+        bool $initiallyPaused = false,
     ): PortfolioProfile {
-        return DB::transaction(function () use ($user, $source, $name, $copyHoldings, $startingCash, $priceMethod): PortfolioProfile {
+        return DB::transaction(function () use ($user, $source, $name, $copyHoldings, $startingCash, $priceMethod, $initiallyPaused): PortfolioProfile {
+            $initialSimulationState = $initiallyPaused
+                ? PortfolioProfile::SIMULATION_PAUSED
+                : PortfolioProfile::SIMULATION_ACTIVE;
             $paper = PortfolioProfile::query()->create([
                 'user_id' => $user->id,
                 'name' => $name,
                 'is_default' => false,
                 'portfolio_type' => PortfolioProfile::TYPE_PAPER,
-                'simulation_state' => PortfolioProfile::SIMULATION_ACTIVE,
+                'simulation_state' => $initialSimulationState,
                 'simulation_price_method' => $priceMethod,
                 'simulation_evidence' => [
                     'provenance' => 'clone_as_paper',
@@ -45,6 +49,7 @@ class PortfolioCloneService
                     'source_profile_name' => $source->name,
                     'copy_holdings' => $copyHoldings,
                     'starting_cash' => $startingCash,
+                    'initial_simulation_state' => $initialSimulationState,
                     'created_at' => now()->toISOString(),
                 ],
             ]);

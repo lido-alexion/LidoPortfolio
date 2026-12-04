@@ -110,6 +110,7 @@ class PortfolioController extends Controller
             'copy_holdings' => ['required', 'boolean'],
             'starting_cash' => ['required', 'numeric', 'gt:0'],
             'simulation_price_method' => ['required', Rule::in(PortfolioProfile::SIMULATION_PRICE_METHODS)],
+            'initially_paused' => ['sometimes', 'boolean'],
         ], [
             'name.regex' => 'Use only letters, numbers, spaces, hyphens, and underscores.',
         ]);
@@ -121,6 +122,7 @@ class PortfolioController extends Controller
             (bool) $validated['copy_holdings'],
             (float) $validated['starting_cash'],
             $validated['simulation_price_method'],
+            (bool) ($validated['initially_paused'] ?? false),
         );
 
         return response()->json(['data' => $paper], 201);

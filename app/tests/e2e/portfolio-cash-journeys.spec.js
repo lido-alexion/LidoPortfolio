@@ -30,7 +30,7 @@ async function prepare(page, viewport, allowed) {
     return { blocked, writes, seal };
 }
 function portfolioWrites(method, path) {
-    return path === '/api/logs/frontend' || (method === 'POST' && /^\/api\/portfolios(?:$|\/1\/clone-as-paper$|\/2\/set-default$|\/3\/simulation\/(?:pause|resume)$)/.test(path)) || (method === 'PUT' && path === '/api/portfolios/3') || (method === 'DELETE' && path === '/api/portfolios/3');
+    return path === '/api/logs/frontend' || (method === 'POST' && /^\/api\/portfolios(?:$|\/1\/clone-as-paper$|\/2\/set-default$|\/[34]\/simulation\/(?:pause|resume)$)/.test(path)) || (method === 'PUT' && path === '/api/portfolios/3') || (method === 'DELETE' && path === '/api/portfolios/3');
 }
 const rowFor = (page, name) => page.locator('li.list-group-item').filter({ has: page.getByText(name, { exact: true }) });
 
@@ -94,26 +94,92 @@ for (const viewport of VIEWPORTS) {
 
         test(`E2E-21 clones separate paper evidence and retries pause without touching the live source (${viewport.name})`, async ({ page }, testInfo) => {
             journeyId(testInfo, 'E2E-21'); const evidence = await prepare(page, viewport, portfolioWrites);
-            let portfolios = [{ ...TEST_PORTFOLIO, portfolio_type: 'live' }]; let cloneFails = true; let pauseFails = true;
+            const source = { ...TEST_PORTFOLIO, portfolio_type: 'live' };
+            const sourceSnapshot = structuredClone(source);
+            let portfolios = [source]; let cloneRequests = 0; let cloneFails = true; let pauseFails = true; let resumeFails = true;
             await page.route('**/api/portfolios', route => route.fulfill({ json: { data: portfolios } }));
             await page.route('**/api/portfolios/1/clone-as-paper', route => {
-                expect(route.request().postDataJSON()).toEqual({ name: 'Main Paper', copy_holdings: false, starting_cash: 75000, simulation_price_method: 'next_close' });
-                if (cloneFails) { cloneFails = false; return route.fulfill({ status: 503, json: { message: 'Synthetic clone unavailable.' } }); }
-                portfolios.push({ id: 3, name: 'Main Paper', is_default: false, portfolio_type: 'paper', simulation_state: 'running' }); return route.fulfill({ status: 201, json: { data: portfolios[1] } });
+                cloneRequests += 1;
+                if (cloneRequests <= 2) {
+                    expect(route.request().postDataJSON()).toEqual({ name: 'Main Paper', copy_holdings: false, starting_cash: 75000, simulation_price_method: 'next_close' });
+                    if (cloneFails) { cloneFails = false; return route.fulfill({ status: 503, json: { message: 'Synthetic clone unavailable.' } }); }
+                    const paper = { id: 3, name: 'Main Paper', is_default: false, portfolio_type: 'paper', simulation_state: 'active' };
+                    portfolios.push(paper); return route.fulfill({ status: 201, json: { data: paper } });
+                }
+                expect(cloneRequests).toBe(3);
+                expect(route.request().postDataJSON()).toEqual({ name: 'Main Paused Paper', copy_holdings: false, initially_paused: true, starting_cash: 75000, simulation_price_method: 'next_close' });
+                const paper = { id: 4, name: 'Main Paused Paper', is_default: false, portfolio_type: 'paper', simulation_state: 'paused' };
+                portfolios.push(paper); return route.fulfill({ status: 201, json: { data: paper } });
             });
-            await page.route(/\/api\/portfolios\/3\/simulation\/(pause|resume)$/, route => {
-                const action = new URL(route.request().url()).pathname.split('/').pop();
-                if (action === 'pause' && pauseFails) { pauseFails = false; return route.fulfill({ status: 503, json: { message: 'Synthetic pause unavailable.' } }); }
-                portfolios = portfolios.map(p => p.id === 3 ? { ...p, simulation_state: action === 'pause' ? 'paused' : 'running' } : p); return route.fulfill({ json: { data: portfolios[1] } });
+            await page.route(/\/api\/portfolios\/[34]\/simulation\/(pause|resume)$/, route => {
+                const request = route.request();
+                const pathname = new URL(request.url()).pathname;
+                const [, portfolioIdText, action] = pathname.match(/\/api\/portfolios\/(\d+)\/simulation\/(pause|resume)$/) ?? [];
+                const portfolioId = Number(portfolioIdText);
+                const portfolio = portfolios.find(p => p.id === portfolioId);
+                expect(request.method()).toBe('POST');
+                expect(request.postData()).toBeNull();
+                expect(portfolio).toBeDefined();
+                expect(portfolio?.portfolio_type).toBe('paper');
+                expect(portfolio?.simulation_state).toBe(action === 'pause' ? 'active' : 'paused');
+
+                if (action === 'pause' && pauseFails) {
+                    pauseFails = false;
+                    return route.fulfill({ status: 503, json: { message: 'Synthetic pause unavailable.' } });
+                }
+                if (portfolioId === 4 && action === 'resume' && resumeFails) {
+                    resumeFails = false;
+                    return route.fulfill({ status: 503, json: { message: 'Synthetic resume unavailable.' } });
+                }
+
+                const state = action === 'pause' ? 'paused' : 'active';
+                portfolios = portfolios.map(p => p.id === portfolioId ? { ...p, simulation_state: state } : p);
+                return route.fulfill({ json: { data: {
+                    portfolio_id: portfolioId,
+                    portfolio_type: 'paper',
+                    state,
+                    price_method: 'next_close',
+                    checkpoint_date: null,
+                    manual_interventions_allowed: state === 'active',
+                    events: [],
+                } } });
             });
             await evidence.seal(); await page.goto('/portfolios'); const main = rowFor(page, 'Main');
             await main.getByRole('button', { name: 'Clone as Paper' }).click(); await main.getByRole('button', { name: 'Cancel', exact: true }).click(); expect(evidence.writes).toEqual([]);
             await main.getByRole('button', { name: 'Clone as Paper' }).click(); await main.getByLabel('Simulated cash').fill('75000'); await main.getByLabel('Fill price').selectOption('next_close'); await main.getByLabel('Copy holdings').uncheck();
+            await expect(main.getByLabel('Start paused')).not.toBeChecked();
             await main.getByRole('button', { name: 'Clone', exact: true }).click(); await expect(page.getByText('Synthetic clone unavailable.', { exact: true })).toBeVisible(); await expect(main.getByLabel('Simulated cash')).toHaveValue('75000');
             await main.getByRole('button', { name: 'Clone', exact: true }).click(); const paper = rowFor(page, 'Main Paper'); await expect(paper.getByText('PAPER', { exact: true })).toBeVisible(); await expect(main.getByText('LIVE', { exact: true })).toBeVisible();
-            await paper.getByRole('button', { name: 'Pause simulation' }).click(); await expect(page.getByText('Synthetic pause unavailable.', { exact: true })).toBeVisible(); await expect(paper.getByRole('button', { name: 'Pause simulation' })).toBeVisible();
-            await paper.getByRole('button', { name: 'Pause simulation' }).click(); await expect(paper.getByRole('button', { name: 'Resume simulation' })).toBeVisible(); await paper.getByRole('button', { name: 'Resume simulation' }).click();
-            await page.reload(); await expect(paper.getByRole('button', { name: 'Pause simulation' })).toBeVisible(); expect(portfolios[0]).toEqual({ ...TEST_PORTFOLIO, portfolio_type: 'live' }); expect(evidence.blocked).toEqual([]); expect(evidence.writes).toHaveLength(5);
+            await paper.getByRole('button', { name: 'Pause simulation' }).click(); await expect(page.getByText('Synthetic pause unavailable.', { exact: true })).toBeVisible(); await expect(paper.getByRole('button', { name: 'Pause simulation' })).toBeVisible(); expect(portfolios.find(p => p.id === 3)?.simulation_state).toBe('active');
+            await paper.getByRole('button', { name: 'Pause simulation' }).click(); await expect(paper.getByRole('button', { name: 'Resume simulation' })).toBeVisible(); expect(portfolios.find(p => p.id === 3)?.simulation_state).toBe('paused'); await paper.getByRole('button', { name: 'Resume simulation' }).click();
+            await page.reload(); await expect(paper.getByRole('button', { name: 'Pause simulation' })).toBeVisible();
+            await main.getByRole('button', { name: 'Clone as Paper' }).click();
+            await main.getByLabel('Paper name').fill('Main Paused Paper');
+            await main.getByLabel('Simulated cash').fill('75000');
+            await main.getByLabel('Fill price').selectOption('next_close');
+            await main.getByLabel('Copy holdings').uncheck();
+            await main.getByLabel('Start paused').check();
+            await main.getByRole('button', { name: 'Clone', exact: true }).click();
+            const initiallyPausedPaper = rowFor(page, 'Main Paused Paper');
+            await expect(initiallyPausedPaper.getByText('PAPER', { exact: true })).toBeVisible();
+            await expect(initiallyPausedPaper.getByRole('button', { name: 'Resume simulation' })).toBeVisible();
+            await expect(initiallyPausedPaper.getByRole('button', { name: 'Pause simulation' })).toHaveCount(0);
+            await initiallyPausedPaper.getByRole('button', { name: 'Resume simulation' }).click();
+            await expect(page.getByText('Synthetic resume unavailable.', { exact: true })).toBeVisible();
+            await expect(initiallyPausedPaper.getByRole('button', { name: 'Resume simulation' })).toBeVisible();
+            expect(portfolios.find(p => p.id === 4)?.simulation_state).toBe('paused');
+            await initiallyPausedPaper.getByRole('button', { name: 'Resume simulation' }).click();
+            await expect(initiallyPausedPaper.getByRole('button', { name: 'Pause simulation' })).toBeVisible();
+            expect(portfolios.find(p => p.id === 4)?.simulation_state).toBe('active');
+            await page.reload();
+            await expect(initiallyPausedPaper.getByRole('button', { name: 'Pause simulation' })).toBeVisible();
+            expect(cloneRequests).toBe(3); expect(portfolios[0]).toEqual(sourceSnapshot); expect(evidence.blocked).toEqual([]);
+            expect(evidence.writes.map(write => `${write.method} ${write.path}`)).toEqual([
+                'POST /api/portfolios/1/clone-as-paper', 'POST /api/portfolios/1/clone-as-paper',
+                'POST /api/portfolios/3/simulation/pause', 'POST /api/portfolios/3/simulation/pause',
+                'POST /api/portfolios/3/simulation/resume', 'POST /api/portfolios/1/clone-as-paper',
+                'POST /api/portfolios/4/simulation/resume', 'POST /api/portfolios/4/simulation/resume',
+            ]);
         });
 
         test(`E2E-22 preserves cash drafts on failure and distinguishes reservations from ledger records (${viewport.name})`, async ({ page }, testInfo) => {

@@ -19,8 +19,10 @@ use App\Services\Artifacts\ArtifactBindingService;
 use App\Services\Artifacts\ArtifactType;
 use App\Services\Artifacts\ReusableArtifactLifecycleService;
 use App\Services\CashManagementService;
+use App\Services\Simulation\PaperSimulationProcessor;
 use App\Support\TradingOsConfig;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Support\Facades\Artisan;
 use Tests\TestCase;
 
 class V5PaperPortfolioFoundationTest extends TestCase
@@ -103,7 +105,9 @@ class V5PaperPortfolioFoundationTest extends TestCase
                 'simulation_price_method' => 'next_open',
             ])->assertCreated()
             ->assertJsonPath('data.portfolio_type', 'paper')
+            ->assertJsonPath('data.simulation_state', 'active')
             ->assertJsonPath('data.simulation_evidence.provenance', 'clone_as_paper')
+            ->assertJsonPath('data.simulation_evidence.initial_simulation_state', 'active')
             ->assertJsonPath('data.simulation_evidence.source_profile_id', $live->id);
 
         $paper = PortfolioProfile::query()->findOrFail($response->json('data.id'));
@@ -142,6 +146,74 @@ class V5PaperPortfolioFoundationTest extends TestCase
 
         $live->holdings()->firstOrFail()->forceFill(['quantity' => 2])->save();
         $this->assertSame(7.0, (float) Holding::query()->where('profile_id', $paper->id)->value('quantity'));
+
+        // Legacy requests omit initially_paused; the committed clone remains eligible for the first processor attempt.
+        $immediateResult = app(PaperSimulationProcessor::class)->process($paper->fresh(), now()->toDateString());
+        $this->assertNotSame('paused', $immediateResult['status']);
+        $this->assertNotSame(PortfolioProfile::SIMULATION_PAUSED, $paper->fresh()->simulation_state);
+    }
+
+    public function test_clone_can_commit_initially_paused_and_immediate_post_commit_processor_attempt_is_a_noop(): void
+    {
+        $user = User::factory()->create();
+        $source = $this->defaultPortfolioFor($user);
+
+        $response = $this->actingAs($user)->withProfileHeader($user, $source)
+            ->postJson('/api/portfolios/'.$source->id.'/clone-as-paper', [
+                'name' => 'Paused Paper Clone',
+                'copy_holdings' => false,
+                'starting_cash' => 25000,
+                'simulation_price_method' => 'next_open',
+                'initially_paused' => true,
+            ])->assertCreated()
+            ->assertJsonPath('data.portfolio_type', 'paper')
+            ->assertJsonPath('data.simulation_state', 'paused')
+            ->assertJsonPath('data.simulation_evidence.initial_simulation_state', 'paused');
+
+        $paper = PortfolioProfile::query()->findOrFail($response->json('data.id'));
+        $this->assertNull($paper->simulation_checkpoint_date);
+        $this->assertSame(0, $paper->transactions()->count());
+
+        // This immediate attempt is deliberately made only after the create request has committed.
+        $result = app(PaperSimulationProcessor::class)->process($paper->fresh(), now()->toDateString());
+
+        $this->assertSame('paused', $result['status']);
+        $this->assertSame(0, $result['processed_sessions']);
+        $this->assertSame('paused', $paper->fresh()->simulation_state);
+        $this->assertNull($paper->fresh()->simulation_checkpoint_date);
+        $this->assertSame(0, $paper->transactions()->count());
+
+        Artisan::call('portfolio:process-paper-simulations', ['--through' => now()->toDateString()]);
+        $this->assertStringContainsString('0 portfolios', Artisan::output());
+    }
+
+    public function test_clone_source_permission_isolation_and_initial_pause_validation(): void
+    {
+        $owner = User::factory()->create();
+        $source = $this->defaultPortfolioFor($owner);
+        $other = User::factory()->create();
+        $otherPortfolio = $this->defaultPortfolioFor($other);
+
+        $this->actingAs($other)->withProfileHeader($other, $otherPortfolio)
+            ->postJson('/api/portfolios/'.$source->id.'/clone-as-paper', [
+                'name' => 'Unauthorized Clone',
+                'copy_holdings' => false,
+                'starting_cash' => 1000,
+                'simulation_price_method' => 'next_open',
+            ])->assertNotFound();
+        $this->assertSame(0, PortfolioProfile::query()->where('user_id', $other->id)
+            ->where('portfolio_type', PortfolioProfile::TYPE_PAPER)->count());
+
+        $this->actingAs($owner)->withProfileHeader($owner, $source)
+            ->postJson('/api/portfolios/'.$source->id.'/clone-as-paper', [
+                'name' => 'Invalid Pause Clone',
+                'copy_holdings' => false,
+                'starting_cash' => 1000,
+                'simulation_price_method' => 'next_open',
+                'initially_paused' => 'later',
+            ])->assertUnprocessable()->assertJsonValidationErrors(['initially_paused']);
+        $this->assertSame(0, PortfolioProfile::query()->where('user_id', $owner->id)
+            ->where('portfolio_type', PortfolioProfile::TYPE_PAPER)->count());
     }
 
     public function test_paper_is_structurally_excluded_from_real_account_performance_and_tax(): void
@@ -251,6 +323,7 @@ class V5PaperPortfolioFoundationTest extends TestCase
                 false,
                 1000,
                 'next_open',
+                true,
             );
             $this->fail('A Watchlist Screener clone must wait for an explicit target Watchlist mapping.');
         } catch (\InvalidArgumentException $exception) {
