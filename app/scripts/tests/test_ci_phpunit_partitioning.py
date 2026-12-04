@@ -809,8 +809,14 @@ class PhpunitPartitioningTests(unittest.TestCase):
         self.assertEqual(len(result.stderr), 16_384)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            first = partitioner._create_attempt_evidence_dir(root, "900", "1")
+            previous_umask = __import__("os").umask(0o022)
+            try:
+                first = partitioner._create_attempt_evidence_dir(root, "900", "1")
+            finally:
+                __import__("os").umask(previous_umask)
+            self.assertEqual(first.stat().st_mode & 0o777, 0o700)
             second = partitioner._create_attempt_evidence_dir(root, "900", "2")
+            self.assertEqual(second.stat().st_mode & 0o777, 0o700)
             self.assertNotEqual(first, second)
             with self.assertRaisesRegex(ValueError, "stale or duplicate"):
                 partitioner._create_attempt_evidence_dir(root, "900", "1")
@@ -1223,8 +1229,13 @@ class PhpunitPartitioningTests(unittest.TestCase):
                    "GITHUB_RUN_ATTEMPT": "2", "GITHUB_SHA": "b" * 40,
                    "STOX_PRE_UPLOAD_BACKEND_STATUS": "failure"}
             with patch.dict(os.environ, env, clear=False):
-                self.assertEqual(partitioner._bind_preupload_backend_status_from_environment(), 0)
+                previous_umask = os.umask(0o022)
+                try:
+                    self.assertEqual(partitioner._bind_preupload_backend_status_from_environment(), 0)
+                finally:
+                    os.umask(previous_umask)
             work = runner_temp / "stox-phpunit-evidence-123-2"
+            self.assertEqual(work.stat().st_mode & 0o777, 0o700)
             summary = json.loads((work / "phpunit-run-summary.json").read_text())
             receipt = json.loads((work / "artifact-evidence.json").read_text())
             self.assertEqual(summary["stage"], "pre-run-setup")

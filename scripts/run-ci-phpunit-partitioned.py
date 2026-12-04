@@ -946,7 +946,9 @@ def _create_attempt_evidence_dir(temp_root: Path, run_id: str, attempt: str) -> 
         raise ValueError("Hosted PHPUnit evidence requires numeric run id and attempt")
     work_dir = temp_root / f"stox-phpunit-evidence-{run_id}-{attempt}"
     try:
-        work_dir.mkdir()
+        # The attempt directory contains the HMAC key and raw inventory. Keep
+        # it private from creation, including the binder's pre-run setup path.
+        work_dir.mkdir(mode=0o700)
     except FileExistsError as error:
         raise ValueError(f"Refusing stale or duplicate PHPUnit evidence directory: {work_dir}") from error
     return work_dir
