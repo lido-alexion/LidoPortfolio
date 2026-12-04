@@ -102,6 +102,40 @@ jobs:
           DB_USERNAME: root
           DB_PASSWORD: root
         run: ../scripts/verify-ci.sh --backend
+      - name: Bind PHPUnit evidence to pre-upload backend status
+        id: bind_phpunit_conclusion
+        if: always()
+        env:
+          STOX_PRE_UPLOAD_BACKEND_STATUS: ${{ job.status }}
+        run: python ../scripts/run-ci-phpunit-partitioned.py --bind-preupload-backend-status
+      - name: Independently rediscover and reconcile PHPUnit inventory
+        if: always() && github.event_name == 'pull_request'
+        run: >-
+          python ../scripts/ci482_independent_inventory.py
+          --app-dir .
+          --work-dir "$RUNNER_TEMP/stox-phpunit-evidence-${{ github.run_id }}-${{ github.run_attempt }}"
+          --receipt "$RUNNER_TEMP/stox-phpunit-evidence-${{ github.run_id }}-${{ github.run_attempt }}/artifact-evidence.json"
+          --run-id '${{ github.run_id }}'
+          --attempt '${{ github.run_attempt }}'
+          --pull-request '${{ github.event.pull_request.number }}'
+          --head '${{ github.event.pull_request.head.sha }}'
+          --tested-merge '${{ github.sha }}'
+      - name: Upload attempt-bound PHPUnit inventory and result evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: phpunit-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stox-phpunit-evidence-${{ github.run_id }}-${{ github.run_attempt }}/artifact-evidence.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload independent same-attempt PHPUnit inventory
+        if: always() && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: phpunit-independent-inventory-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/stox-phpunit-evidence-${{ github.run_id }}-${{ github.run_attempt }}/independent-expanded-inventory.json
+          if-no-files-found: error
+          retention-days: 14
   frontend:
     name: Frontend tests and production build (Node 22)
     runs-on: ubuntu-latest

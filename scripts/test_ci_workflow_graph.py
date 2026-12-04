@@ -41,6 +41,82 @@ class WorkflowGraphTests(unittest.TestCase):
         self.assertEqual(JOBS["ai-runtime"]["name"], "Python AI and FastMCP contracts")
         self.assertEqual(JOBS["frontend"]["timeout-minutes"], "45")
 
+    def test_backend_evidence_upload_is_attempt_bound_and_does_not_replace_gate(self):
+        backend = JOBS["backend"]
+        verifier = [step for step in backend["steps"] if "verify-ci.sh --backend" in step.get("run", "")]
+        uploads = [step for step in backend["steps"]
+                   if step.get("uses", "").startswith("actions/upload-artifact")]
+        self.assertEqual(len(verifier), 1)
+        receipt_upload = [step for step in uploads if step.get("with", {}).get("name", "").startswith("phpunit-evidence-")]
+        self.assertEqual(len(receipt_upload), 1)
+        upload = receipt_upload[0]
+        binders = [step for step in backend["steps"]
+                   if "--bind-preupload-backend-status" in step.get("run", "")]
+        self.assertEqual(len(binders), 1)
+        binder = binders[0]
+        self.assertEqual(binder["if"], "always()")
+        self.assertEqual(binder["env"]["STOX_PRE_UPLOAD_BACKEND_STATUS"], "${{ job.status }}")
+        # A binder error must not suppress an already-written sanitized receipt.
+        # If binding/upload fails, these steps still fail the required backend job.
+        self.assertEqual(upload["if"], "always()")
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        self.assertIn("${{ github.run_id }}-${{ github.run_attempt }}", upload["with"]["name"])
+        self.assertIn("${{ github.run_id }}-${{ github.run_attempt }}", upload["with"]["path"])
+        self.assertEqual(upload["with"]["retention-days"], "14")
+
+    def test_pr_independent_inventory_is_collected_and_uploaded_for_same_attempt(self):
+        backend = JOBS["backend"]
+        collector = next(step for step in backend["steps"] if "ci482_independent_inventory.py" in step.get("run", ""))
+        upload = next(step for step in backend["steps"]
+                      if step.get("with", {}).get("name", "").startswith("phpunit-independent-inventory-"))
+        binder = next(step for step in backend["steps"] if "--bind-preupload-backend-status" in step.get("run", ""))
+        receipt_upload = next(step for step in backend["steps"]
+                              if step.get("with", {}).get("name", "").startswith("phpunit-evidence-"))
+        steps = backend["steps"]
+        self.assertLess(steps.index(binder), steps.index(collector))
+        self.assertLess(steps.index(collector), steps.index(receipt_upload))
+        self.assertLess(steps.index(receipt_upload), steps.index(upload))
+        self.assertEqual(collector["if"], "always() && github.event_name == 'pull_request'")
+        self.assertIn("--bind-preupload-backend-status", "\n".join(step.get("run", "") for step in backend["steps"]))
+        for identity in ("github.run_id", "github.run_attempt", "github.event.pull_request.number",
+                         "github.event.pull_request.head.sha", "github.sha"):
+            self.assertIn(identity, collector["run"] + str(collector.get("env", {})))
+        self.assertEqual(upload["if"], "always() && github.event_name == 'pull_request'")
+        self.assertEqual(upload["with"]["if-no-files-found"], "error")
+        self.assertIn("stox-phpunit-evidence-${{ github.run_id }}-${{ github.run_attempt }}", collector["run"])
+        self.assertIn("artifact-evidence.json", collector["run"])
+        self.assertIn("independent-expanded-inventory.json", upload["with"]["path"])
+        self.assertIn("github.run_id", upload["with"]["name"])
+        self.assertIn("github.run_attempt", upload["with"]["name"])
+        self.assertEqual(upload["with"]["retention-days"], "14")
+
+    def test_backend_upload_failure_or_cancellation_cannot_be_reported_as_acceptance(self):
+        backend = JOBS["backend"]
+        uploads = [step for step in backend["steps"]
+                   if step.get("uses", "").startswith("actions/upload-artifact")]
+        package = JOBS["package"]
+        for simulated_upload_outcome in ("failure", "cancelled"):
+            with self.subTest(upload_outcome=simulated_upload_outcome):
+                # Both artifacts remain mandatory after failed/cancelled collection.
+                self.assertEqual(len(uploads), 2)
+                for upload in uploads:
+                    self.assertEqual(upload["if"], "always()" if "github.event_name" not in upload["if"]
+                                     else "always() && github.event_name == 'pull_request'")
+                    self.assertEqual(upload["with"]["if-no-files-found"], "error")
+                    self.assertNotIn("continue-on-error", upload)
+                self.assertNotIn("continue-on-error", backend)
+                self.assertIn("backend", package["needs"])
+                self.assertTrue(all("github.run_attempt" in upload["with"]["name"] for upload in uploads))
+
+    def test_batch_policy_remains_an_offline_fixture_and_deploy_graph_is_unchanged(self):
+        workflows = "\n".join(path.read_text() for path in (ROOT / ".github/workflows").glob("*.yml"))
+        self.assertNotIn("ci_batch_policy", workflows)
+        self.assertNotIn("run_scheduled_dry_run", workflows)
+        self.assertEqual(JOBS["deploy"]["needs"], ["package"])
+        self.assertEqual(JOBS["deploy"]["uses"], "./.github/workflows/deploy-stoxla-production.yml")
+        self.assertEqual(DEPLOY_WORKFLOW["jobs"]["deploy"]["concurrency"]["group"],
+                         "stoxla-production-deploy")
+
     def test_package_waits_for_each_applicable_canonical_check(self):
         needs = JOBS["package"]["needs"]
         self.assertEqual(set(needs), {"changes", "backend", "frontend", "vps-health", "ci-followup-watcher", "ai-runtime"})
