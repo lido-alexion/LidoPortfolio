@@ -194,7 +194,7 @@ export default function PortfoliosPage() {
             await api.post(`/portfolios/${portfolio.id}/clone-as-paper`, {
                 name,
                 copy_holdings: cloneCopyHoldings,
-                initially_paused: cloneInitiallyPaused,
+                ...(cloneInitiallyPaused ? { initially_paused: true } : {}),
                 starting_cash: Number(cloneCash),
                 simulation_price_method: clonePriceMethod,
             });

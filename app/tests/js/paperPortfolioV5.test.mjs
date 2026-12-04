@@ -25,7 +25,7 @@ test('Paper identity and pause lifecycle remain visible while broker authority i
 
 test('Paper clone can opt into an initially paused state while defaulting to active', () => {
     assert.match(portfolios, /const \[cloneInitiallyPaused, setCloneInitiallyPaused\] = useState\(false\)/);
-    assert.match(portfolios, /initially_paused: cloneInitiallyPaused/);
+    assert.match(portfolios, /\.\.\.\(cloneInitiallyPaused \? \{ initially_paused: true \} : \{\}\)/);
     assert.match(portfolios, /id=\{`clone-paused-\$\{portfolio\.id\}`\}/);
     assert.match(portfolios, />Start paused</);
 });
