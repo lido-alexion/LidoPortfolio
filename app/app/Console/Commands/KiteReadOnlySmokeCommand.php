@@ -4,6 +4,7 @@ namespace App\Console\Commands;
 
 use App\Models\User;
 use App\Services\Broker\BrokerConnectionService;
+use App\Services\Broker\KiteAvailableEquityFunds;
 use App\Services\Broker\KiteBrokerGateway;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Http;
@@ -72,7 +73,7 @@ class KiteReadOnlySmokeCommand extends Command
                 $shape = match (self::PATHS[count($responses)] ?? null) {
                     '/portfolio/holdings' => is_array($data),
                     '/portfolio/positions' => is_array($data) && is_array($data['net'] ?? null),
-                    '/user/margins/equity' => is_array($data) && is_numeric(data_get($data, 'available.live_balance', $data['net'] ?? null)),
+                    '/user/margins/equity' => is_array($data) && KiteAvailableEquityFunds::liveBalance($data) !== null,
                     default => false,
                 };
                 $responses[] = $response->getStatusCode() === 200 && ($body['status'] ?? null) === 'success' && $shape;

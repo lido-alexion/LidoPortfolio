@@ -115,7 +115,7 @@ Current anchors: `InternalRecommendationMatcher`, `InternalTransferValuationFina
 
 Execution uses the authoritative target amount, capital-resolved capacity, internal/external progress and remaining monetary gap. The next external quantity is floored to whole shares from the remaining gap using the stored reference close and is bounded by remaining capital.
 
-Before each residual BUY placement, the Kite adapter refreshes the Investor account's current equity `available.live_balance`, falling back to Kite's documented `net` field. StoX further floors BUY quantity to those shared funds. An unavailable funds response blocks the attempt.
+Before each residual BUY placement, the Kite adapter refreshes the Investor account's current equity `available.live_balance`. A missing, negative, non-numeric or non-finite live balance blocks the attempt; Kite's aggregate `net` and `available.collateral` are never substitutes for BUY affordability. StoX further floors BUY quantity to those shared funds. An unavailable funds response blocks the attempt.
 
 StoX must never assume pending SELL proceeds are available live broker cash. Internal matching and a submitted SELL do not themselves make those proceeds spendable by a subsequent BUY.
 
@@ -354,7 +354,7 @@ Test coverage gap — implementation audit follow-up:
 |---|---|
 | Approved recommendation not submitted | Recommendation status, execution mode, entitlement, TOTP, halt, quote policy, broker readiness, calendar/window, reconciliation and `LiveBrokerExecutionService` gate result |
 | Order stuck pending/open/unknown | `TradingOrder`, broker order ID/status, `OrderTransaction`, `ReconcileBrokerOrdersCommand`, broker gateway snapshot and idempotency/submission key |
-| BUY unexpectedly resized or blocked | Remaining target/capital state, stored reference price, `available.live_balance`/`net`, MarginException mapping and quantity-floor logic |
+| BUY unexpectedly resized or blocked | Remaining target/capital state, stored reference price, `available.live_balance`, MarginException mapping and quantity-floor logic |
 | Duplicate broker order suspected | Submission key, `ExecutionBatch`/`ExecutionDecision`, in-flight status, retry path and reconciliation records; do not resubmit until state is resolved |
 | Kite callback/login failure | Encrypted callback state lifetime/user binding, allowlisted return path, `BrokerConnectionService`, `KiteCallbackTest` and broker credentials |
 | Execution blocked unexpectedly | Safety event/halt, mode, entitlement, TOTP, profile ownership, stock/strategy validity, calendar/window and reconciliation attention |
