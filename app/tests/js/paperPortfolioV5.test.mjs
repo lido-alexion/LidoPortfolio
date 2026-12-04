@@ -22,3 +22,10 @@ test('Paper identity and pause lifecycle remain visible while broker authority i
     assert.match(execution, /Paper portfolios never connect or submit to Kite/);
     assert.match(dashboard, /Kite submission and reconciliation are unavailable/);
 });
+
+test('Paper clone can opt into an initially paused state while defaulting to active', () => {
+    assert.match(portfolios, /const \[cloneInitiallyPaused, setCloneInitiallyPaused\] = useState\(false\)/);
+    assert.match(portfolios, /initially_paused: cloneInitiallyPaused/);
+    assert.match(portfolios, /id=\{`clone-paused-\$\{portfolio\.id\}`\}/);
+    assert.match(portfolios, />Start paused</);
+});

@@ -43,6 +43,7 @@ export default function PortfoliosPage() {
     const [cloneId, setCloneId] = useState(null);
     const [cloneName, setCloneName] = useState('');
     const [cloneCopyHoldings, setCloneCopyHoldings] = useState(true);
+    const [cloneInitiallyPaused, setCloneInitiallyPaused] = useState(false);
     const [cloneCash, setCloneCash] = useState('100000');
     const [clonePriceMethod, setClonePriceMethod] = useState('next_open');
     const [cloning, setCloning] = useState(false);
@@ -176,6 +177,7 @@ export default function PortfoliosPage() {
         setCloneId(portfolio.id);
         setCloneName(`${portfolio.name} Paper`);
         setCloneCopyHoldings(true);
+        setCloneInitiallyPaused(false);
         setCloneCash('100000');
         setClonePriceMethod('next_open');
     };
@@ -192,6 +194,7 @@ export default function PortfoliosPage() {
             await api.post(`/portfolios/${portfolio.id}/clone-as-paper`, {
                 name,
                 copy_holdings: cloneCopyHoldings,
+                initially_paused: cloneInitiallyPaused,
                 starting_cash: Number(cloneCash),
                 simulation_price_method: clonePriceMethod,
             });
@@ -372,7 +375,7 @@ export default function PortfoliosPage() {
                                                 <label className="form-label small mb-1" htmlFor={`clone-cash-${portfolio.id}`}>Simulated cash</label>
                                                 <input id={`clone-cash-${portfolio.id}`} type="number" min="0.01" step="0.01" className="form-control form-control-sm" value={cloneCash} onChange={(event) => setCloneCash(event.target.value)} />
                                             </div>
-                                            <div className="col-md-3">
+                                            <div className="col-md-2">
                                                 <label className="form-label small mb-1" htmlFor={`clone-price-${portfolio.id}`}>Fill price</label>
                                                 <select id={`clone-price-${portfolio.id}`} className="form-select form-select-sm" value={clonePriceMethod} onChange={(event) => setClonePriceMethod(event.target.value)}>
                                                     <option value="next_open">Next open</option>
@@ -381,11 +384,15 @@ export default function PortfoliosPage() {
                                                     <option value="high_low_midpoint">High/low midpoint</option>
                                                 </select>
                                             </div>
-                                            <div className="col-md-2 form-check mb-1">
+                                            <div className="col-md-1 form-check mb-1">
                                                 <input id={`clone-holdings-${portfolio.id}`} type="checkbox" className="form-check-input" checked={cloneCopyHoldings} onChange={(event) => setCloneCopyHoldings(event.target.checked)} />
                                                 <label className="form-check-label small" htmlFor={`clone-holdings-${portfolio.id}`}>Copy holdings</label>
                                             </div>
-                                            <div className="col-md-2 d-flex gap-2">
+                                            <div className="col-md-1 form-check mb-1">
+                                                <input id={`clone-paused-${portfolio.id}`} type="checkbox" className="form-check-input" checked={cloneInitiallyPaused} onChange={(event) => setCloneInitiallyPaused(event.target.checked)} />
+                                                <label className="form-check-label small" htmlFor={`clone-paused-${portfolio.id}`} title="Simulation will not process until you resume it.">Start paused</label>
+                                            </div>
+                                            <div className="col-md-3 d-flex gap-2">
                                                 <button type="button" className="btn btn-primary btn-sm" disabled={cloning} onClick={() => cloneAsPaper(portfolio)}>{cloning ? 'Cloning…' : 'Clone'}</button>
                                                 <button type="button" className="btn btn-outline-secondary btn-sm" disabled={cloning} onClick={() => setCloneId(null)}>Cancel</button>
                                             </div>

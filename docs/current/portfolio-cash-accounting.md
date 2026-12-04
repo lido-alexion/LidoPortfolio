@@ -336,6 +336,24 @@ Portfolio-scoped routes require active-profile access unless explicitly user/adm
 
 Routes are not permission to bypass profile ownership, transaction validation, recommendation execution gates or ledger invariants.
 
+### Clone a portfolio as Paper
+
+`POST /api/portfolios/{portfolio}/clone-as-paper` requires write access to an owned source portfolio. Its JSON body is:
+
+```json
+{
+  "name": "Research Paper",
+  "copy_holdings": true,
+  "starting_cash": 100000,
+  "simulation_price_method": "next_open",
+  "initially_paused": false
+}
+```
+
+`name`, `copy_holdings`, `starting_cash` and `simulation_price_method` are required. The optional `initially_paused` boolean defaults to `false`, preserving the existing active-on-create behavior. If true, the independent PAPER profile is inserted as paused in the same transaction as its cash, optional opening holdings, artifact pins and runtime projections; there is no committed active interval. The 201 response is `{ "data": <portfolio> }` and reports `simulation_state` as `active` or `paused` plus `simulation_evidence.initial_simulation_state`.
+
+Both choices retain `clone_as_paper` provenance, exact pinned Strategy/artifact dependency versions, the user's holdings-copy choice, independent simulated cash, and no copied historical trades or performance. Source records are not changed. The clone does not synchronize with its source. Copied Screener schedules and Telegram delivery remain disabled, including when the Paper clone starts active. A paused clone is excluded from processing and notification work until explicitly resumed.
+
 ## 24. Services And Ownership
 
 Stable ownership boundaries:

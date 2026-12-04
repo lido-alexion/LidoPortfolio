@@ -1311,9 +1311,9 @@ export const JOURNEY_TOPICS = Object.freeze([
     "guide": "/docs/journeys/10-portfolio-cash.html#e2e-21-clone-a-live-portfolio-into-a-distinct-paper-simulation",
     "steps": [
       "Open `/portfolios`, locate the source and choose Clone as Paper.",
-      "Review Paper name, positive Simulated cash, Fill price and Copy holdings. Cancel abandons the form without cloning.",
+      "Review Paper name, positive Simulated cash, Fill price and Copy holdings. Optionally choose Start paused; this creates the Paper portfolio already paused, with no active processing interval. Cancel abandons the form without cloning.",
       "Choose Clone. A failed request leaves the draft available for correction or retry.",
-      "Confirm a separate PAPER portfolio with the chosen name; the original LIVE portfolio remains present.",
+      "Confirm a separate PAPER portfolio with the chosen name and selected initial state; the original LIVE portfolio remains present and unchanged.",
       "Pause simulation and confirm its action changes to Resume simulation only after success. Retry a rejected pause while the previous state remains visible.",
       "Resume simulation and verify the active simulation state after reload. Its worker follows effective-session checkpoints and must never submit a live broker order."
     ],
