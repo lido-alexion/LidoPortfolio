@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   isolated-native-mysql-diagnostic:
-    name: Isolated PR496 single-class diagnostic
+    name: "PR candidate: isolated PR496 source diagnostic"
     if: github.event.pull_request.base.ref == 'master'
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -68,4 +68,14 @@ jobs:
           ref: 8bd0e92db1c1b18f65387a59472fccd574e9f1ac
           path: diagnostic-source
       - name: Run fixed single-class diagnostic
+        env:
+          STOX_DIAGNOSTIC_EVIDENCE_PATH: ${{ runner.temp }}/ci482-native-mysql-evidence-${{ github.run_id }}-${{ github.run_attempt }}/evidence.json
         run: python3 scripts/ci482_native_mysql_diagnostic.py diagnostic-source
+      - name: Upload sanitized diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci482-native-mysql-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci482-native-mysql-evidence-${{ github.run_id }}-${{ github.run_attempt }}/evidence.json
+          if-no-files-found: error
+          retention-days: 14

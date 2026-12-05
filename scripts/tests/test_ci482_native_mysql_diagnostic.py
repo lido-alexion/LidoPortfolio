@@ -42,6 +42,9 @@ def junit(*, classname=None, skipped=False, failed=False, tests=1):
 
 
 class NativeMysqlDiagnosticTests(unittest.TestCase):
+    def test_fixed_test_source_is_exact_pr496_commit(self):
+        self.assertEqual(diagnostic.EXPECTED_SOURCE, "8bd0e92db1c1b18f65387a59472fccd574e9f1ac")
+
     def test_pr_workflow_provenance_and_fixed_hosted_database_are_required(self):
         diagnostic.validate_hosted_identity(hosted_env())
         diagnostic.validate_database_environment(hosted_env())
@@ -90,6 +93,29 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                 target.write_text("<?php // changed tracked test source\n")
                 with self.assertRaisesRegex(ValueError, "source_identity"):
                     diagnostic.validate_source(root, digest)
+
+    def test_nested_junit_rollup_is_counted_once_and_malformed_totals_rejected(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "nested.xml"
+            root = ET.Element("testsuites")
+            outer = ET.SubElement(root, "testsuite", tests="1", errors="0", failures="0", skipped="0")
+            inner = ET.SubElement(outer, "testsuite", tests="1", errors="0", failures="0", skipped="0")
+            case = ET.SubElement(inner, "testcase", classname=diagnostic.TARGET_CLASS, name="testKnownFailure")
+            path.write_bytes(ET.tostring(root))
+            self.assertEqual(diagnostic.parse_junit(path), ("passed", "target"))
+            outer.set("tests", "2")
+            path.write_bytes(ET.tostring(root))
+            self.assertEqual(diagnostic.parse_junit(path), ("unknown", "ambiguous"))
+            outer.set("tests", "1")
+            case.set("classname", "SyntheticDiagnosticPositiveControlTest")
+            ET.SubElement(case, "error", type="PDOException").text = "SQLSTATE[40001] diagnostic positive control"
+            for suite in (outer, inner):
+                suite.set("errors", "1")
+            path.write_bytes(ET.tostring(root))
+            self.assertEqual(diagnostic._junit_control(path, "SyntheticDiagnosticPositiveControlTest"), ("captured", "target", "PDOException"))
+            outer.set("errors", "0")
+            path.write_bytes(ET.tostring(root))
+            self.assertEqual(diagnostic._junit_control(path, "SyntheticDiagnosticPositiveControlTest"), ("unknown", "ambiguous", None))
 
     def test_junit_case_identity_and_terminal_outcome_establish_success(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -151,7 +177,7 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                          "test=ScreenerVersionAllocationConcurrencyTest identity=missing stage=test_process "
                          "category=database_exception exception=PDOException sqlstate=40001 timeout=false "
                          "truncated=false exit_code=255 location=unknown phpunit_event=unknown "
-                         "target_discovery=unknown")
+                         "target_discovery=unknown runner_stage=unknown")
         for output in ("SQLSTATE[40001] SQLSTATE[HY000]", "SQLSTATE[123]", "SQLSTATE[]"):
             self.assertIsNone(contract.classify_failure(output)[1])
         line = contract.evidence_line(stage="raw", category="secret", sqlstate="123",
@@ -160,7 +186,7 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                                       exception_class="SecretLeakingException", exit_code=999)
         self.assertEqual(line, "test=KnownClass identity=ambiguous stage=unknown category=unknown "
                          "exception=unknown sqlstate=unknown timeout=unknown truncated=unknown "
-                         "exit_code=unknown location=unknown phpunit_event=unknown target_discovery=unknown")
+                         "exit_code=unknown location=unknown phpunit_event=unknown target_discovery=unknown runner_stage=unknown")
 
     def test_phpunit_startup_categories_and_event_fields_are_allowlisted(self):
         samples = (
@@ -226,9 +252,11 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                 diagnostic, "validate_source", return_value="snapshot"
             ), patch.object(diagnostic, "validate_database_environment"), patch.object(
                 diagnostic, "_prepare", return_value=None
+            ), patch.object(diagnostic, "_positive_control", return_value=(True, diagnostic.DiagnosticResult(
+                "passed", None, "test_process", False, None, "target", control_status="passed"
+            ))), patch.object(diagnostic, "_phpunit_discovery", return_value=None
             ), patch.object(diagnostic.tempfile, "TemporaryDirectory", RetainedTemporaryDirectory), patch.object(
                 diagnostic, "_bounded_capture", side_effect=[
-                    (0, "Available tests:\n - " + diagnostic.TARGET_CLASS + "::test_synthetic\n", False, False),
                     (2, raw, False, False),
                 ]
             ):
@@ -305,9 +333,11 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                 diagnostic, "validate_source", return_value="snapshot"
             ), patch.object(diagnostic, "validate_database_environment"), patch.object(
                 diagnostic, "_prepare", return_value=None
+            ), patch.object(diagnostic, "_positive_control", return_value=(True, diagnostic.DiagnosticResult(
+                "passed", None, "test_process", False, None, "target", control_status="passed"
+            ))), patch.object(diagnostic, "_phpunit_discovery", return_value=None
             ), patch.object(diagnostic.tempfile, "TemporaryDirectory", RetainedTemporaryDirectory), patch.object(
                 diagnostic, "_bounded_capture", side_effect=[
-                    (0, "Available tests:\n - " + diagnostic.TARGET_CLASS + "::test_synthetic\n", False, False),
                     (255, raw, False, False),
                 ]
             ):
@@ -369,15 +399,162 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
         )
         self.assertTrue(timeout)
 
+    def test_phpunit_125_execution_lifecycle_and_exact_target_identity(self):
+        self.assertEqual(diagnostic._runner_stage(""), "unknown")
+        self.assertEqual(diagnostic._runner_stage("PHPUnit Started\nTest Runner Configured"), "bootstrap")
+        self.assertEqual(diagnostic._runner_stage("Bootstrap Finished\nTest Suite Loaded"), "discovery")
+        self.assertEqual(diagnostic._runner_stage("Test Suite Loaded (1 test)"), "discovery")
+        self.assertEqual(diagnostic._runner_stage("Test Runner Execution Started (1 test)"), "test_execution")
+        self.assertTrue(diagnostic._event_confirms_target(
+            f"Test Suite Started ({diagnostic.TARGET_CLASS}, 1 test)", diagnostic.TARGET_CLASS
+        ))
+        self.assertFalse(diagnostic._event_confirms_target(
+            "Test Suite Started (Tests\\Feature\\OtherTest, 1 test)", diagnostic.TARGET_CLASS
+        ))
+
+    def test_positive_control_must_capture_expected_exception_in_junit_and_events(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+
+            def control_process(command, _cwd, _env, _timeout):
+                junit_path = Path(command[command.index("--log-junit") + 1])
+                event_path = Path(command[command.index("--log-events-text") + 1])
+                root = ET.Element("testsuite", tests="1", errors="1", failures="0", skipped="0")
+                case = ET.SubElement(root, "testcase", classname="SyntheticDiagnosticPositiveControlTest",
+                                     name="testKnownFailure")
+                ET.SubElement(case, "error", type="PDOException", message="SQLSTATE[40001] synthetic")
+                junit_path.write_bytes(ET.tostring(root))
+                event_path.write_text(
+                    "PHPUnit Started\nTest Runner Configured\nBootstrap Finished\n"
+                    "Test Runner Execution Started (1 test)\n"
+                    "Test Suite Started (SyntheticDiagnosticPositiveControlTest, 1 test)\n"
+                    "Test Errored (SyntheticDiagnosticPositiveControlTest::testKnownFailure)\n",
+                    encoding="utf-8",
+                )
+                return 2, "", False, False
+
+            with patch.object(diagnostic, "_bounded_capture", side_effect=control_process):
+                passed, result = diagnostic._positive_control(Path("/isolated/app"), {}, temp)
+            self.assertTrue(passed)
+            self.assertEqual(result.control_status, "passed")
+            self.assertEqual(result.exception_class, "PDOException")
+            self.assertEqual(result.runner_stage, "test_execution")
+
+    def test_control_stage_failure_fails_closed_and_artifact_excludes_raw_output(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+            secret_output = "PHPUnit bootstrap fatal secret=never-upload-this"
+
+            def failed_control(command, _cwd, _env, _timeout):
+                event_path = Path(command[command.index("--log-events-text") + 1])
+                event_path.write_text("PHPUnit Started\nTest Runner Configured\n", encoding="utf-8")
+                return 2, secret_output, False, False
+
+            with patch.object(diagnostic, "_bounded_capture", side_effect=failed_control):
+                passed, result = diagnostic._positive_control(Path("/isolated/app"), {}, temp)
+            self.assertFalse(passed)
+            self.assertEqual(result.control_status, "failed")
+            self.assertEqual(result.runner_stage, "bootstrap")
+            self.assertEqual(result.exit_code, 2)
+            artifact = temp / "evidence.json"
+            diagnostic.write_artifact(artifact, result)
+            receipt = artifact.read_text(encoding="utf-8")
+            self.assertIn('"control_status": "failed"', receipt)
+            self.assertIn('"runner_stage": "bootstrap"', receipt)
+            self.assertIn('"positive_control_exception": "unknown"', receipt)
+            self.assertNotIn("never-upload-this", receipt)
+
+            passed = diagnostic.DiagnosticResult(
+                "unknown", None, "test_process", False, None, "unknown", control_status="passed"
+            )
+            diagnostic.write_artifact(artifact, passed)
+            receipt = artifact.read_text(encoding="utf-8")
+            self.assertIn('"positive_control_exception": "PDOException"', receipt)
+            self.assertIn('"positive_control_sqlstate": "40001"', receipt)
+            self.assertIn('"positive_control_runner_stage": "test_execution"', receipt)
+
+    def test_control_rejects_missing_or_malformed_junit_and_wrong_exception(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "control.xml"
+            self.assertEqual(diagnostic._junit_control(path, "SyntheticDiagnosticPositiveControlTest"),
+                             ("unknown", "missing", None))
+            path.write_text("<testsuite tests='1'", encoding="utf-8")
+            self.assertEqual(diagnostic._junit_control(path, "SyntheticDiagnosticPositiveControlTest"),
+                             ("unknown", "ambiguous", None))
+            root = ET.Element("testsuite", tests="1", errors="1", failures="0", skipped="0")
+            case = ET.SubElement(root, "testcase", classname="SyntheticDiagnosticPositiveControlTest",
+                                 name="testKnownFailure")
+            ET.SubElement(case, "error", type="SecretException", message="password=hidden")
+            path.write_bytes(ET.tostring(root))
+            self.assertEqual(diagnostic._junit_control(path, "SyntheticDiagnosticPositiveControlTest"),
+                             ("identity_unknown", "target", None))
+
+    def test_positive_control_timeout_is_a_failed_control(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+            diagnostic, "_bounded_capture", return_value=(None, "", True, False)
+        ):
+            passed, result = diagnostic._positive_control(Path("/isolated/app"), {}, Path(directory))
+        self.assertFalse(passed)
+        self.assertTrue(result.timeout)
+        self.assertEqual(result.control_status, "failed")
+        self.assertEqual(result.junit_identity, "unknown")
+
+    def test_positive_control_rejects_failure_exit_one_even_with_similar_receipts(self):
+        with tempfile.TemporaryDirectory() as directory:
+            temp = Path(directory)
+
+            def failure_process(command, _cwd, _env, _timeout):
+                junit_path = Path(command[command.index("--log-junit") + 1])
+                event_path = Path(command[command.index("--log-events-text") + 1])
+                root = ET.Element("testsuite", tests="1", errors="0", failures="1", skipped="0")
+                case = ET.SubElement(root, "testcase", classname="SyntheticDiagnosticPositiveControlTest",
+                                     name="testKnownFailure")
+                ET.SubElement(case, "failure", type="PDOException", message="SQLSTATE[40001] synthetic")
+                junit_path.write_bytes(ET.tostring(root))
+                event_path.write_text(
+                    "PHPUnit Started (PHPUnit 12.5.34 using PHP 8.5.10 (cli) on Linux)\n"
+                    "Test Runner Configured\nBootstrap Finished\n"
+                    "Test Runner Execution Started (1 test)\n"
+                    "Test Suite Started (SyntheticDiagnosticPositiveControlTest, 1 test)\n"
+                    "Test Failed (SyntheticDiagnosticPositiveControlTest::testKnownFailure)\n",
+                    encoding="utf-8",
+                )
+                return 1, "", False, False
+
+            with patch.object(diagnostic, "_bounded_capture", side_effect=failure_process):
+                passed, result = diagnostic._positive_control(Path("/isolated/app"), {}, temp)
+            self.assertFalse(passed)
+            self.assertEqual(result.control_status, "failed")
+
+    def test_failed_positive_control_prevents_discovery_and_native_execution(self):
+        failure = diagnostic.DiagnosticResult(
+            "phpunit_bootstrap_error", None, "test_process", False, None, "missing",
+            exit_code=2, phpunit_event="test_execution", runner_stage="bootstrap",
+            control_status="failed",
+        )
+        with patch.object(diagnostic, "validate_hosted_identity"), patch.object(
+            diagnostic, "validate_source", return_value="snapshot"
+        ), patch.object(diagnostic, "validate_database_environment"), patch.object(
+            diagnostic, "_prepare", return_value=None
+        ), patch.object(diagnostic, "_positive_control", return_value=(False, failure)), patch.object(
+            diagnostic, "_phpunit_discovery"
+        ) as discovery, patch.object(diagnostic, "_bounded_capture") as native:
+            result = diagnostic.run(Path("/isolated/source"), hosted_env())
+        self.assertEqual(result.control_status, "failed")
+        discovery.assert_not_called()
+        native.assert_not_called()
+
     def test_exact_test_command_is_fixed_and_no_source_change_is_accepted(self):
         source = Path("/isolated/source")
         with patch.object(diagnostic, "validate_hosted_identity"), patch.object(
             diagnostic, "validate_source", return_value="snapshot"
         ), patch.object(diagnostic, "validate_database_environment"), patch.object(
             diagnostic, "_prepare", return_value=None
+        ), patch.object(diagnostic, "_positive_control", return_value=(True, diagnostic.DiagnosticResult(
+            "passed", None, "test_process", False, None, "target", control_status="passed"
+        ))), patch.object(diagnostic, "_phpunit_discovery", return_value=None
         ), patch.object(diagnostic, "parse_junit", return_value=("passed", "target")), patch.object(
             diagnostic, "_bounded_capture", side_effect=[
-                (0, "Available tests:\n - " + diagnostic.TARGET_CLASS + "::test_synthetic\n", False, False),
                 (0, "arbitrary stdout", False, False),
             ]
         ) as execute:
@@ -388,16 +565,14 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
         self.assertEqual(result, diagnostic.DiagnosticResult(
             "passed", None, "test_process", False, None, "target", exit_code=0,
             capture_truncated=False, phpunit_event="test_execution", target_discovery="confirmed",
+            runner_stage="unknown", control_status="passed",
         ))
-        discovery_command = execute.call_args_list[0].args[0]
-        self.assertEqual(discovery_command[:4], diagnostic.PHPUNIT_COMMAND)
-        self.assertIn("--list-tests", discovery_command)
-        command = execute.call_args_list[1].args[0]
+        command = execute.call_args_list[0].args[0]
         self.assertEqual(command[:4], diagnostic.PHPUNIT_COMMAND)
         self.assertEqual(command[-2:], [diagnostic.TARGET_FILE,
                                         "--filter=ScreenerVersionAllocationConcurrencyTest"])
         self.assertNotIn("--list-tests", command)
-        self.assertEqual(execute.call_count, 2)
+        self.assertEqual(execute.call_count, 1)
 
 
 if __name__ == "__main__":

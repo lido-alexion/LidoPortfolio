@@ -125,7 +125,8 @@ def evidence_line(*, stage: str | None, category: str | None, sqlstate: str | No
                   timeout: bool | None, location: str | None, test_identity: str | None = None,
                   junit_identity: str | None = None, exception_class: str | None = None,
                   exit_code: int | None = None, capture_truncated: bool | None = None,
-                  phpunit_event: str | None = None, target_discovery: str | None = None) -> str:
+                  phpunit_event: str | None = None, target_discovery: str | None = None,
+                  runner_stage: str | None = None) -> str:
     safe_stage = stage if stage in STAGES else "unknown"
     safe_category = category if category in CATEGORIES else "unknown"
     safe_test = test_identity if test_identity and re.fullmatch(r"[A-Za-z0-9_]{1,100}", test_identity) else "unknown"
@@ -137,6 +138,7 @@ def evidence_line(*, stage: str | None, category: str | None, sqlstate: str | No
     safe_exit = str(exit_code) if isinstance(exit_code, int) and not isinstance(exit_code, bool) and -255 <= exit_code <= 255 else "unknown"
     safe_event = phpunit_event if phpunit_event in {"target_discovery", "test_execution"} else "unknown"
     safe_discovery = target_discovery if target_discovery in {"confirmed", "missing", "unknown"} else "unknown"
+    safe_runner_stage = runner_stage if runner_stage in {"unknown", "runner", "bootstrap", "discovery", "test_execution"} else "unknown"
     safe_location = "unknown"
     if location:
         path, sep, raw_line = location.rpartition(":")
@@ -148,4 +150,4 @@ def evidence_line(*, stage: str | None, category: str | None, sqlstate: str | No
     return (f"test={safe_test} identity={safe_identity} stage={safe_stage} category={safe_category} "
             f"exception={safe_exception} sqlstate={safe_state} timeout={safe_timeout} truncated={safe_truncated} "
             f"exit_code={safe_exit} location={safe_location} phpunit_event={safe_event} "
-            f"target_discovery={safe_discovery}")
+            f"target_discovery={safe_discovery} runner_stage={safe_runner_stage}")
