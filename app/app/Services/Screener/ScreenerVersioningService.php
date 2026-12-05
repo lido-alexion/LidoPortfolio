@@ -3,8 +3,10 @@
 namespace App\Services\Screener;
 
 use App\Exceptions\DomainException;
+use App\Models\ReusableArtifactVersion;
 use App\Models\Screener;
 use App\Models\ScreenerVersion;
+use App\Services\Artifacts\ArtifactType;
 use App\Services\Artifacts\DefinitionHasher;
 use App\Services\Artifacts\ScreenerRuntimeSelection;
 use Illuminate\Support\Facades\DB;
@@ -32,6 +34,73 @@ final class ScreenerVersioningService
         return $this->captureArtifactVersion($selection, true);
     }
 
+    /**
+     * Materialize a Portfolio-local immutable snapshot for an exact published
+     * Screener dependency. This is used by prospective projections such as a
+     * Paper clone, where the bound current version can differ from a Strategy's
+     * published dependency pin. It never changes the mutable current Screener
+     * projection or rewrites an existing snapshot.
+     *
+     * @param array<string,mixed> $definition
+     * @param array{scope:string,watchlist_id:?int,index_symbol:?string} $scopeEvidence
+     */
+    public function captureArtifactDependencyVersion(
+        Screener $screener,
+        ReusableArtifactVersion $artifactVersion,
+        array $definition,
+        array $scopeEvidence,
+    ): ScreenerVersion {
+        if ($artifactVersion->status !== ReusableArtifactVersion::STATUS_PUBLISHED
+            || $artifactVersion->artifact?->artifact_type !== ArtifactType::SCREENER
+            || (int) $screener->reusable_artifact_id !== (int) $artifactVersion->artifact_id) {
+            throw new DomainException(
+                'An exact published Screener dependency is required to create a runtime snapshot.',
+                'SCREENER_DEPENDENCY_VERSION_INVALID',
+            );
+        }
+
+        return DB::transaction(function () use ($screener, $artifactVersion, $definition, $scopeEvidence): ScreenerVersion {
+            $locked = Screener::query()->lockForUpdate()->findOrFail($screener->id);
+            if ((int) $locked->profile_id !== (int) $screener->profile_id
+                || (int) $locked->reusable_artifact_id !== (int) $artifactVersion->artifact_id) {
+                throw new DomainException(
+                    'The Portfolio Screener projection changed; refresh before creating a dependency snapshot.',
+                    'SCREENER_RUNTIME_CHANGED',
+                );
+            }
+
+            $existing = ScreenerVersion::query()->where('screener_id', $locked->id)->lockForUpdate()->get()
+                ->filter(fn (ScreenerVersion $row): bool => (int) (($row->metadata_json ?? [])['reusable_artifact_version_id'] ?? 0) === (int) $artifactVersion->id);
+            if ($existing->count() === 1) {
+                return $existing->sole();
+            }
+            if ($existing->count() > 1) {
+                throw new DomainException(
+                    'The exact Screener dependency has ambiguous Portfolio runtime snapshots.',
+                    'SCREENER_DEPENDENCY_VERSION_AMBIGUOUS',
+                );
+            }
+
+            $runtime = clone $locked;
+            $runtime->forceFill([
+                'definition_json' => $definition,
+                'scope' => $scopeEvidence['scope'],
+                'watchlist_id' => $scopeEvidence['watchlist_id'],
+                'index_symbol' => $scopeEvidence['index_symbol'],
+            ]);
+            $payload = $this->semanticPayload($runtime);
+            $hash = DefinitionHasher::hash($payload);
+            $number = ((int) ScreenerVersion::query()->where('screener_id', $locked->id)->lockForUpdate()->max('version')) + 1;
+            $this->writeVersionRow($locked, $number, $payload, $hash,
+                'Projected exact immutable Screener artifact dependency snapshot', [
+                    'captured_for_runtime_at' => now()->toIso8601String(),
+                    'reusable_artifact_version_id' => (int) $artifactVersion->id,
+                ]);
+
+            return ScreenerVersion::query()->where('screener_id', $locked->id)->where('version', $number)->firstOrFail();
+        });
+    }
+
     private function captureArtifactVersion(ScreenerRuntimeSelection $selection, bool $adoptNewSemantics): ScreenerVersion
     {
         return DB::transaction(function () use ($selection, $adoptNewSemantics) {
@@ -57,7 +126,7 @@ final class ScreenerVersioningService
             $payload = $this->semanticPayload($runtime);
             $hash = DefinitionHasher::hash($payload);
             $number = max(1, (int) $locked->artifact_version);
-            $version = ScreenerVersion::query()->where('screener_id', $locked->id)->where('version', $number)->first();
+            $version = ScreenerVersion::query()->where('screener_id', $locked->id)->where('version', $number)->lockForUpdate()->first();
             if ($version) {
                 $stored = clone $locked;
                 $stored->forceFill([
@@ -81,7 +150,7 @@ final class ScreenerVersioningService
                             'SCREENER_RUNTIME_SEMANTICS_CONFLICT',
                         );
                     }
-                    $number = max($number, (int) ScreenerVersion::query()->where('screener_id', $locked->id)->max('version')) + 1;
+                    $number = max($number, (int) ScreenerVersion::query()->where('screener_id', $locked->id)->lockForUpdate()->max('version')) + 1;
                 } else {
                     if (! $adoptNewSemantics) {
                         throw new DomainException(
@@ -89,16 +158,16 @@ final class ScreenerVersioningService
                             'SCREENER_RUNTIME_SEMANTICS_CONFLICT',
                         );
                     }
-                    $number = max($number, (int) ScreenerVersion::query()->where('screener_id', $locked->id)->max('version')) + 1;
+                    $number = max($number, (int) ScreenerVersion::query()->where('screener_id', $locked->id)->lockForUpdate()->max('version')) + 1;
                 }
-            } elseif ($number < (int) ScreenerVersion::query()->where('screener_id', $locked->id)->max('version')) {
+            } elseif ($number < (int) ScreenerVersion::query()->where('screener_id', $locked->id)->lockForUpdate()->max('version')) {
                 if (! $adoptNewSemantics) {
                     throw new DomainException(
                         'A historical Screener version gap cannot be inferred from a new run.',
                         'SCREENER_RUNTIME_SEMANTICS_CONFLICT',
                     );
                 }
-                $number = ((int) ScreenerVersion::query()->where('screener_id', $locked->id)->max('version')) + 1;
+                $number = ((int) ScreenerVersion::query()->where('screener_id', $locked->id)->lockForUpdate()->max('version')) + 1;
             }
             $this->writeVersionRow($locked, $number, $payload, $hash,
                 'Captured selected immutable artifact/binding semantics; historical rows preserved', [
@@ -118,41 +187,51 @@ final class ScreenerVersioningService
     /** Resolve the current ordinary Screener semantic version. */
     public function ensureCurrentVersion(Screener $screener): ScreenerVersion
     {
-        $versionNumber = max(1, (int) ($screener->artifact_version ?? 1));
-        $existing = ScreenerVersion::query()
-            ->where('screener_id', $screener->id)
-            ->where('version', $versionNumber)
-            ->first();
-        if ($existing) {
-            return $existing;
-        }
+        return DB::transaction(function () use ($screener): ScreenerVersion {
+            $locked = Screener::query()->lockForUpdate()->findOrFail($screener->id);
+            $versionNumber = max(1, (int) ($locked->artifact_version ?? 1));
+            $existing = ScreenerVersion::query()
+                ->where('screener_id', $locked->id)
+                ->where('version', $versionNumber)
+                ->lockForUpdate()
+                ->first();
+            if ($existing) {
+                return $existing;
+            }
 
-        $this->afterUpdate($screener->fresh() ?? $screener, null, 'Backfilled semantic version snapshot');
+            $this->afterUpdate($locked, null, 'Backfilled semantic version snapshot');
 
-        return ScreenerVersion::query()
-            ->where('screener_id', $screener->id)
-            ->where('version', max(1, (int) ($screener->fresh()?->artifact_version ?? $versionNumber)))
-            ->firstOrFail();
+            $locked->refresh();
+
+            return ScreenerVersion::query()
+                ->where('screener_id', $locked->id)
+                ->where('version', max(1, (int) ($locked->artifact_version ?? $versionNumber)))
+                ->lockForUpdate()
+                ->firstOrFail();
+        });
     }
 
     public function afterCreate(Screener $screener, ?string $changeNotes = null): Screener
     {
-        $payload = $this->semanticPayload($screener);
-        $hash = DefinitionHasher::hash($payload);
+        return DB::transaction(function () use ($screener, $changeNotes): Screener {
+            $screener = Screener::query()->lockForUpdate()->findOrFail($screener->id);
+            $payload = $this->semanticPayload($screener);
+            $hash = DefinitionHasher::hash($payload);
 
-        if ($screener->slug === null || $screener->slug === '') {
-            $screener->slug = $this->uniqueSlug($screener);
-        }
-        $screener->artifact_version = max(1, (int) ($screener->artifact_version ?? 1));
-        $screener->definition_hash = $hash;
-        $screener->artifact_status = $screener->artifact_status ?: ($screener->is_enabled ? 'active' : 'draft');
-        $screener->save();
+            if ($screener->slug === null || $screener->slug === '') {
+                $screener->slug = $this->uniqueSlug($screener);
+            }
+            $screener->artifact_version = max(1, (int) ($screener->artifact_version ?? 1));
+            $screener->definition_hash = $hash;
+            $screener->artifact_status = $screener->artifact_status ?: ($screener->is_enabled ? 'active' : 'draft');
+            $screener->save();
 
-        if (! ScreenerVersion::query()->where('screener_id', $screener->id)->where('version', 1)->exists()) {
-            $this->writeVersionRow($screener, 1, $payload, $hash, $changeNotes ?? 'Initial registry version');
-        }
+            if (! ScreenerVersion::query()->where('screener_id', $screener->id)->where('version', 1)->lockForUpdate()->exists()) {
+                $this->writeVersionRow($screener, 1, $payload, $hash, $changeNotes ?? 'Initial registry version');
+            }
 
-        return $screener->fresh();
+            return $screener->fresh();
+        });
     }
 
     /**
@@ -160,46 +239,63 @@ final class ScreenerVersioningService
      */
     public function afterUpdate(Screener $screener, ?string $previousHash, ?string $changeNotes = null): Screener
     {
-        $payload = $this->semanticPayload($screener);
-        $hash = DefinitionHasher::hash($payload);
+        return DB::transaction(function () use ($screener, $previousHash, $changeNotes): Screener {
+            // Every allocator serializes on the parent row. Child checks are locking
+            // reads too, so an outer REPEATABLE READ snapshot cannot hide a version
+            // committed while this transaction waited for the parent lock.
+            $pendingProjection = $screener->getDirty();
+            $screener = Screener::query()->lockForUpdate()->findOrFail($screener->id);
+            if ($pendingProjection !== []) {
+                if ($previousHash !== null && $screener->definition_hash !== $previousHash) {
+                    throw new DomainException('The Screener changed; refresh before capturing its semantic version.', 'SCREENER_RUNTIME_CHANGED');
+                }
+                $screener->forceFill($pendingProjection);
+            }
+            $payload = $this->semanticPayload($screener);
+            $hash = DefinitionHasher::hash($payload);
 
-        if ($screener->slug === null || $screener->slug === '') {
-            $screener->slug = $this->uniqueSlug($screener);
-        }
+            if ($screener->slug === null || $screener->slug === '') {
+                $screener->slug = $this->uniqueSlug($screener);
+            }
 
-        $definitionChanged = $previousHash === null || $previousHash !== $hash;
-        $hasAnyVersion = ScreenerVersion::query()->where('screener_id', $screener->id)->exists();
+            $definitionChanged = $previousHash === null || $previousHash !== $hash;
+            $hasAnyVersion = ScreenerVersion::query()->where('screener_id', $screener->id)->lockForUpdate()->exists();
 
-        if (! $hasAnyVersion) {
-            $screener->artifact_version = 1;
-            $screener->definition_hash = $hash;
-            $screener->artifact_status = $screener->artifact_status ?: ($screener->is_enabled ? 'active' : 'draft');
-            $screener->save();
-            $this->writeVersionRow($screener, 1, $payload, $hash, $changeNotes ?? 'Initial registry version');
+            if (! $hasAnyVersion) {
+                $screener->artifact_version = 1;
+                $screener->definition_hash = $hash;
+                $screener->artifact_status = $screener->artifact_status ?: ($screener->is_enabled ? 'active' : 'draft');
+                $screener->save();
+                $this->writeVersionRow($screener, 1, $payload, $hash, $changeNotes ?? 'Initial registry version');
+
+                return $screener->fresh();
+            }
+
+            if ($definitionChanged) {
+                $next = max(
+                    1,
+                    (int) ($screener->artifact_version ?? 1),
+                    (int) ScreenerVersion::query()->where('screener_id', $screener->id)->lockForUpdate()->max('version'),
+                ) + 1;
+                $screener->artifact_version = $next;
+                $screener->definition_hash = $hash;
+                $screener->artifact_status = $screener->artifact_status ?: ($screener->is_enabled ? 'active' : 'draft');
+                $screener->save();
+                $this->writeVersionRow(
+                    $screener,
+                    $next,
+                    $payload,
+                    $hash,
+                    $changeNotes ?? 'Semantic screener updated'
+                );
+            } else {
+                $screener->definition_hash = $hash;
+                $screener->artifact_status = $screener->artifact_status ?: ($screener->is_enabled ? 'active' : 'draft');
+                $screener->save();
+            }
 
             return $screener->fresh();
-        }
-
-        if ($definitionChanged) {
-            $next = max(1, (int) ($screener->artifact_version ?? 1) + 1);
-            $screener->artifact_version = $next;
-            $screener->definition_hash = $hash;
-            $screener->artifact_status = $screener->artifact_status ?: ($screener->is_enabled ? 'active' : 'draft');
-            $screener->save();
-            $this->writeVersionRow(
-                $screener,
-                $next,
-                $payload,
-                $hash,
-                $changeNotes ?? 'Semantic screener updated'
-            );
-        } else {
-            $screener->definition_hash = $hash;
-            $screener->artifact_status = $screener->artifact_status ?: ($screener->is_enabled ? 'active' : 'draft');
-            $screener->save();
-        }
-
-        return $screener->fresh();
+        });
     }
 
     /**
@@ -293,8 +389,8 @@ final class ScreenerVersioningService
             'version' => $version,
             'definition_json' => $definition,
             'scope' => $payload['scope'] ?? $screener->scope,
-            'watchlist_id' => $payload['watchlist_id'] ?? $screener->watchlist_id,
-            'index_symbol' => $payload['index_symbol'] ?? $screener->index_symbol,
+            'watchlist_id' => array_key_exists('watchlist_id', $payload) ? $payload['watchlist_id'] : $screener->watchlist_id,
+            'index_symbol' => array_key_exists('index_symbol', $payload) ? $payload['index_symbol'] : $screener->index_symbol,
             'metadata_json' => array_merge([
                 'name' => $screener->name,
                 'slug' => $screener->slug,
