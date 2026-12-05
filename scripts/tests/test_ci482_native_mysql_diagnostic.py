@@ -95,19 +95,45 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "result.xml"
             path.write_bytes(junit(tests=3))
-            self.assertEqual(diagnostic.parse_junit(path), ("passed", True))
+            self.assertEqual(diagnostic.parse_junit(path), ("passed", "target"))
             path.write_bytes(junit(skipped=True))
-            self.assertEqual(diagnostic.parse_junit(path), ("test_skipped", False))
+            self.assertEqual(diagnostic.parse_junit(path), ("test_skipped", "target"))
             path.write_bytes(junit(failed=True))
-            self.assertEqual(diagnostic.parse_junit(path), ("assertion_failure", False))
+            self.assertEqual(diagnostic.parse_junit(path), ("assertion_failure", "target"))
             path.write_bytes(junit(classname="Tests\\Feature\\OtherTest"))
-            self.assertEqual(diagnostic.parse_junit(path), ("unknown", False))
+            self.assertEqual(diagnostic.parse_junit(path), ("unknown", "missing"))
             path.write_bytes(junit(tests=0))
-            self.assertEqual(diagnostic.parse_junit(path), ("unknown", False))
+            self.assertEqual(diagnostic.parse_junit(path), ("unknown", "missing"))
+            mixed = ET.Element("testsuite", tests="2")
+            ET.SubElement(mixed, "testcase", classname=diagnostic.TARGET_CLASS, name="target")
+            ET.SubElement(mixed, "testcase", classname="Tests\\Feature\\OtherTest", name="other")
+            path.write_bytes(ET.tostring(mixed))
+            self.assertEqual(diagnostic.parse_junit(path), ("unknown", "ambiguous"))
             path.write_text("<testsuite tests='1'")
-            self.assertEqual(diagnostic.parse_junit(path), ("unknown", False))
+            self.assertEqual(diagnostic.parse_junit(path), ("unknown", "ambiguous"))
             path.write_bytes(b"x" * (diagnostic.MAX_JUNIT_BYTES + 1))
-            self.assertEqual(diagnostic.parse_junit(path), ("unknown", False))
+            self.assertEqual(diagnostic.parse_junit(path), ("unknown", "ambiguous"))
+            path.unlink()
+            self.assertEqual(diagnostic.parse_junit(path), ("unknown", "missing"))
+
+    def test_junit_exception_details_are_read_only_for_the_confirmed_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "result.xml"
+            root = ET.Element("testsuite", tests="1")
+            case = ET.SubElement(root, "testcase", classname=diagnostic.TARGET_CLASS, name="case")
+            ET.SubElement(case, "error", type="PDOException", message="SQLSTATE[HY000] secret=hidden")
+            path.write_bytes(ET.tostring(root))
+            details = diagnostic.junit_failure_details(path)
+            self.assertIn("PDOException", details)
+            self.assertIn("SQLSTATE[HY000]", details)
+            self.assertNotIn("secret=hidden", contract.evidence_line(
+                stage="test_process", category="database_exception", sqlstate="HY000",
+                timeout=False, location=None, junit_identity="target",
+                exception_class=contract.safe_exception_class(details), exit_code=1,
+            ))
+            case.set("classname", "Tests\\Feature\\OtherTest")
+            path.write_bytes(ET.tostring(root))
+            self.assertEqual(diagnostic.junit_failure_details(path), "")
 
     def test_sqlstate_category_stack_and_truncation_are_bounded(self):
         raw = "PDOException SQLSTATE[40001] at app/tests/Feature/ExampleTest.php:44 private query"
@@ -119,13 +145,112 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                          "scripts/tests/test_ci482_native_mysql_diagnostic.py:44")
         self.assertEqual(contract.evidence_line(stage="test_process", category="database_exception",
                                                 sqlstate="40001", timeout=False, location=None,
-                                                test_identity="ScreenerVersionAllocationConcurrencyTest"),
-                         "test=ScreenerVersionAllocationConcurrencyTest stage=test_process category=database_exception sqlstate=40001 timeout=false location=unknown")
+                                                test_identity="ScreenerVersionAllocationConcurrencyTest",
+                                                junit_identity="missing", exception_class="PDOException",
+                                                exit_code=255, capture_truncated=False),
+                         "test=ScreenerVersionAllocationConcurrencyTest identity=missing stage=test_process "
+                         "category=database_exception exception=PDOException sqlstate=40001 timeout=false "
+                         "truncated=false exit_code=255 location=unknown")
         for output in ("SQLSTATE[40001] SQLSTATE[HY000]", "SQLSTATE[123]", "SQLSTATE[]"):
             self.assertIsNone(contract.classify_failure(output)[1])
         line = contract.evidence_line(stage="raw", category="secret", sqlstate="123",
-                                      timeout=None, location="/tmp/private.php:1")
-        self.assertEqual(line, "test=unknown stage=unknown category=unknown sqlstate=unknown timeout=unknown location=unknown")
+                                      timeout=None, location="/tmp/private.php:1",
+                                      test_identity="KnownClass", junit_identity="ambiguous",
+                                      exception_class="SecretLeakingException", exit_code=999)
+        self.assertEqual(line, "test=KnownClass identity=ambiguous stage=unknown category=unknown "
+                         "exception=unknown sqlstate=unknown timeout=unknown truncated=unknown "
+                         "exit_code=unknown location=unknown")
+
+    def test_adversarial_startup_output_becomes_safe_structured_receipt(self):
+        secret = "db-password=super-secret"
+        startup = ("PHP Fatal error: Uncaught PDOException: SQLSTATE[HY000] " + secret
+                   + " in /home/runner/work/private/app/bootstrap.php:12")
+        self.assertEqual(contract.safe_exception_class(startup), "PDOException")
+        category, state = contract.classify_failure(startup)
+        self.assertEqual((category, state), ("database_exception", "HY000"))
+        line = contract.evidence_line(
+            stage="test_process", category=category, sqlstate=state, timeout=False,
+            location=None, test_identity="ScreenerVersionAllocationConcurrencyTest",
+            junit_identity="missing", exception_class=contract.safe_exception_class(startup),
+            exit_code=255, capture_truncated=False,
+        )
+        self.assertIn("identity=missing", line)
+        self.assertIn("exception=PDOException", line)
+        self.assertIn("sqlstate=HY000", line)
+        self.assertIn("exit_code=255", line)
+        self.assertNotIn(secret, line)
+        self.assertNotIn("runner/work", line)
+
+        ambiguous = "PDOException: SQLSTATE[40001] then SQLSTATE[HY000] token=other-secret"
+        category, state = contract.classify_failure(ambiguous)
+        self.assertIsNone(state)
+        safe = contract.evidence_line(
+            stage="test_process", category=category, sqlstate=state, timeout=False,
+            location=None, test_identity="ScreenerVersionAllocationConcurrencyTest",
+            junit_identity="ambiguous",
+            exception_class=contract.safe_exception_class(ambiguous), exit_code=1,
+            capture_truncated=False,
+        )
+        self.assertNotIn("other-secret", safe)
+        self.assertIn("identity=ambiguous", safe)
+        self.assertIn("sqlstate=unknown", safe)
+
+        arbitrary = "Uncaught SecretLeakingException: auth-token=top-secret"
+        self.assertIsNone(contract.safe_exception_class(arbitrary))
+        self.assertNotIn("top-secret", contract.evidence_line(
+            stage="test_process", category="unknown", sqlstate=None, timeout=False, location=None,
+            junit_identity="missing", exception_class=contract.safe_exception_class(arbitrary),
+            exit_code=255,
+        ))
+
+    def test_phpunit_early_startup_failure_keeps_classification_without_junit(self):
+        raw = "Uncaught PDOException: SQLSTATE[HY000] password=secret-value"
+        with patch.object(diagnostic, "validate_hosted_identity"), patch.object(
+            diagnostic, "validate_source", return_value="snapshot"
+        ), patch.object(diagnostic, "validate_database_environment"), patch.object(
+            diagnostic, "_prepare", return_value=None
+        ), patch.object(diagnostic, "_bounded_capture", return_value=(255, raw, False, False)):
+            result = diagnostic.run(Path("/isolated/source"), hosted_env())
+        self.assertEqual(result.category, "database_exception")
+        self.assertEqual(result.sqlstate, "HY000")
+        self.assertEqual(result.junit_identity, "missing")
+        self.assertEqual(result.exception_class, "PDOException")
+        self.assertEqual(result.exit_code, 255)
+        receipt = contract.evidence_line(
+            stage=result.stage, category=result.category, sqlstate=result.sqlstate,
+            timeout=result.timeout, location=result.location, junit_identity=result.junit_identity,
+            exception_class=result.exception_class, exit_code=result.exit_code,
+        )
+        self.assertNotIn("secret-value", receipt)
+
+    def test_database_probe_requires_approved_mysql_version_and_schema(self):
+        with patch.object(diagnostic, "_bounded_capture", return_value=(0, "database_ok\n", False, False)) as probe:
+            self.assertIsNone(diagnostic._verify_database(Path("/isolated/app"), hosted_env()))
+        command = probe.call_args.args[0]
+        self.assertEqual(command[:2], ["php", "-r"])
+        self.assertIn("VERSION()", command[2])
+        self.assertIn("lidoportfolio_ci", command[2])
+        with patch.object(diagnostic, "_bounded_capture", return_value=(65, "secret host", False, False)):
+            result = diagnostic._verify_database(Path("/isolated/app"), hosted_env())
+        line = contract.evidence_line(
+            stage=result.stage, category=result.category, sqlstate=result.sqlstate,
+            timeout=result.timeout, location=result.location, junit_identity=result.junit_identity,
+            exception_class=result.exception_class, exit_code=result.exit_code,
+        )
+        self.assertNotIn("secret host", line)
+        self.assertEqual(result.category, "preflight_failed")
+        with patch.object(diagnostic, "_bounded_capture",
+                          return_value=(255, "PDOException SQLSTATE[HY000] db-password=hidden", False, False)):
+            result = diagnostic._verify_database(Path("/isolated/app"), hosted_env())
+        receipt = contract.evidence_line(
+            stage=result.stage, category=result.category, sqlstate=result.sqlstate,
+            timeout=result.timeout, location=result.location, junit_identity=result.junit_identity,
+            exception_class=result.exception_class, exit_code=result.exit_code,
+        )
+        self.assertEqual(result.category, "database_exception")
+        self.assertEqual(result.sqlstate, "HY000")
+        self.assertEqual(result.exception_class, "PDOException")
+        self.assertNotIn("db-password", receipt)
 
     def test_capture_is_bounded_and_process_timeout_is_explicit(self):
         command = [sys.executable, "-c", "import sys; sys.stdout.write('x'*100); sys.stderr.write('y'*100)"]
@@ -145,14 +270,17 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
             diagnostic, "validate_source", return_value="snapshot"
         ), patch.object(diagnostic, "validate_database_environment"), patch.object(
             diagnostic, "_prepare", return_value=None
-        ), patch.object(diagnostic, "parse_junit", return_value=("passed", True)), patch.object(
+        ), patch.object(diagnostic, "parse_junit", return_value=("passed", "target")), patch.object(
             diagnostic, "_bounded_capture", return_value=(0, "arbitrary stdout", False, False)
         ) as execute:
             # Avoid a real temp directory path while exercising command construction.
             with patch.object(diagnostic.tempfile, "TemporaryDirectory") as temp_dir:
                 temp_dir.return_value.__enter__.return_value = "/tmp"
                 result = diagnostic.run(source, hosted_env())
-        self.assertEqual(result, ("passed", None, "test_process", False, None))
+        self.assertEqual(result, diagnostic.DiagnosticResult(
+            "passed", None, "test_process", False, None, "target", exit_code=0,
+            capture_truncated=False,
+        ))
         self.assertEqual(execute.call_args.args[0][-2:], [diagnostic.TARGET_FILE,
                                                          "--filter=ScreenerVersionAllocationConcurrencyTest"])
 

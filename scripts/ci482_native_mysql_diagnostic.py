@@ -12,8 +12,11 @@ import sys
 import tempfile
 import threading
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 
-from ci_test_diagnostics import MAX_CAPTURE_BYTES, classify_failure, evidence_line, safe_location
+from ci_test_diagnostics import (
+    MAX_CAPTURE_BYTES, classify_failure, evidence_line, safe_exception_class, safe_location,
+)
 
 
 EXPECTED_SOURCE = "8bd0e92db1c1b18f65387a59472fccd574e9f1ac"
@@ -29,6 +32,19 @@ CHILD_ENV_KEYS = (
     "DB_HOST", "DB_PORT", "DB_DATABASE", "DB_USERNAME", "DB_PASSWORD", "DB_URL", "DB_SOCKET",
     "CACHE_STORE", "QUEUE_CONNECTION", "MAIL_MAILER", "SESSION_DRIVER", "BROADCAST_CONNECTION",
 )
+
+
+@dataclass(frozen=True)
+class DiagnosticResult:
+    category: str
+    sqlstate: str | None
+    stage: str
+    timeout: bool
+    location: str | None
+    junit_identity: str
+    exception_class: str | None = None
+    exit_code: int | None = None
+    capture_truncated: bool | None = None
 
 
 def child_environment(env: dict[str, str]) -> dict[str, str]:
@@ -149,10 +165,44 @@ def _bounded_capture(command: list[str], cwd: Path, env: dict[str, str],
     return returncode, output, timed_out, any(truncated)
 
 
-def _prepare(app_dir: Path, env: dict[str, str]) -> tuple[str, str | None, str, bool, str | None] | None:
+def _verify_database(app_dir: Path, env: dict[str, str]) -> DiagnosticResult | None:
+    """Require the configured connection to reach only the disposable MySQL 8.4 schema."""
+    probe = (
+        '$pdo=new PDO("mysql:host=".getenv("DB_HOST").";port=".getenv("DB_PORT").'
+        '";dbname=".getenv("DB_DATABASE"),getenv("DB_USERNAME"),getenv("DB_PASSWORD"));'
+        '$row=$pdo->query("SELECT VERSION(), DATABASE()")->fetch(PDO::FETCH_NUM);'
+        'if(!preg_match("/^8\\\\.4\\\\./",(string)$row[0])||$row[1]!=="lidoportfolio_ci"){'
+        'fwrite(STDERR,"database_guard");exit(65);} echo "database_ok\\n";'
+    )
+    code, captured, timed_out, truncated = _bounded_capture(["php", "-r", probe], app_dir, env, 15)
+    if timed_out:
+        return DiagnosticResult("process_timeout", None, "preflight", True, None, "missing",
+                                exit_code=code, capture_truncated=truncated)
+    if code is None:
+        return DiagnosticResult("process_start_failed", None, "preflight", False, None, "missing")
+    if truncated:
+        _category, state = classify_failure(captured)
+        return DiagnosticResult("unknown", state, "preflight", False, None, "missing",
+                                safe_exception_class(captured), code, True)
+    if code != 0:
+        category, state = classify_failure(captured)
+        if category in {"unknown", "unclassified_exception"}:
+            category = "preflight_failed"
+        return DiagnosticResult(category, state, "preflight", False, None, "missing",
+                                safe_exception_class(captured), code, False)
+    if captured.strip() != "database_ok":
+        return DiagnosticResult("preflight_failed", None, "preflight", False, None, "missing",
+                                exit_code=code, capture_truncated=False)
+    return None
+
+
+def _prepare(app_dir: Path, env: dict[str, str]) -> DiagnosticResult | None:
     example = app_dir / ".env.example"
     if not example.is_file():
-        return "preflight_failed", None, "preflight", False, None
+        return DiagnosticResult("preflight_failed", None, "preflight", False, None, "missing")
+    db_error = _verify_database(app_dir, env)
+    if db_error is not None:
+        return db_error
     (app_dir / ".env").write_bytes(example.read_bytes())
     commands = (
         (["composer", "check-platform-reqs", "--no-dev"], "dependency_setup", 120),
@@ -164,39 +214,73 @@ def _prepare(app_dir: Path, env: dict[str, str]) -> tuple[str, str | None, str, 
     for command, stage, timeout_seconds in commands:
         code, captured, timed_out, truncated = _bounded_capture(command, app_dir, env, timeout_seconds)
         if timed_out:
-            return "process_timeout", None, stage, True, None
+            return DiagnosticResult("process_timeout", None, stage, True, None, "missing",
+                                    exit_code=code, capture_truncated=truncated)
         if truncated:
-            return "unknown", None, stage, False, None
+            _category, state = classify_failure(captured)
+            return DiagnosticResult("unknown", state, stage, False, None, "missing",
+                                    safe_exception_class(captured), code, True)
+        if code is None:
+            return DiagnosticResult("process_start_failed", None, stage, False, None, "missing")
         if code != 0:
             category, state = classify_failure(captured)
-            return category, state, stage, False, safe_location(captured, app_dir.parent)
+            return DiagnosticResult(category, state, stage, False, safe_location(captured, app_dir.parent),
+                                    "missing", safe_exception_class(captured), code, False)
     return None
 
 
-def parse_junit(path: Path) -> tuple[str, bool]:
+def parse_junit(path: Path) -> tuple[str, str]:
     """Establish actual case outcomes from PHPUnit's XML, never a stdout phrase."""
     try:
-        if not path.is_file() or path.stat().st_size > MAX_JUNIT_BYTES:
-            return "unknown", False
+        if not path.is_file():
+            return "unknown", "missing"
+        if path.stat().st_size > MAX_JUNIT_BYTES:
+            return "unknown", "ambiguous"
         root = ET.parse(path).getroot()
     except (OSError, ET.ParseError):
-        return "unknown", False
+        return "unknown", "ambiguous"
     suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
     cases = [case for suite in suites for case in suite.findall("testcase")]
+    if not cases:
+        return "unknown", "missing"
     try:
         declared = sum(int(suite.get("tests", "-1")) for suite in suites)
     except ValueError:
-        return "unknown", False
-    if not cases or declared != len(cases) or any(case.get("classname") != TARGET_CLASS for case in cases):
-        return "unknown", False
+        return "unknown", "ambiguous"
+    classes = [case.get("classname") for case in cases]
+    if not any(classname == TARGET_CLASS for classname in classes):
+        return "unknown", "missing"
+    if declared != len(cases) or any(classname != TARGET_CLASS for classname in classes):
+        return "unknown", "ambiguous"
     if any(case.find("skipped") is not None for case in cases):
-        return "test_skipped", False
+        return "test_skipped", "target"
     if any(case.find("failure") is not None or case.find("error") is not None for case in cases):
-        return "assertion_failure", False
-    return "passed", True
+        return "assertion_failure", "target"
+    return "passed", "target"
 
 
-def run(source_root: Path, env: dict[str, str] | None = None) -> tuple[str, str | None, str, bool, str | None]:
+def junit_failure_details(path: Path) -> str:
+    """Read bounded failure fields only; callers must keep this text private."""
+    try:
+        if not path.is_file() or path.stat().st_size > MAX_JUNIT_BYTES:
+            return ""
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return ""
+    suites = [root] if root.tag == "testsuite" else list(root.findall(".//testsuite"))
+    cases = [case for suite in suites for case in suite.findall("testcase")]
+    if not cases or any(case.get("classname") != TARGET_CLASS for case in cases):
+        return ""
+    pieces: list[str] = []
+    for case in cases:
+        for node in (case.find("failure"), case.find("error")):
+            if node is None:
+                continue
+            pieces.extend((node.get("type", ""), node.get("message", ""), node.text or ""))
+    return "\n".join(pieces)[:MAX_CAPTURE_BYTES]
+
+
+def run(source_root: Path, env: dict[str, str] | None = None) -> DiagnosticResult:
     environment = dict(os.environ if env is None else env)
     validate_hosted_identity(environment)
     source_digest = validate_source(source_root)
@@ -215,34 +299,49 @@ def run(source_root: Path, env: dict[str, str] | None = None) -> tuple[str, str 
         code, captured, timed_out, truncated = _bounded_capture(command, app_dir, test_env, MAX_RUNTIME_SECONDS)
         validate_source(source_root, source_digest)
         if timed_out:
-            return "process_timeout", None, "test_process", True, None
+            return DiagnosticResult("process_timeout", None, "test_process", True, None, "unknown",
+                                    exit_code=code, capture_truncated=truncated)
+        xml_details = junit_failure_details(junit)
+        diagnostic_text = captured + "\n" + xml_details
+        if code is None:
+            return DiagnosticResult("process_start_failed", None, "test_process", False, None,
+                                    "missing", exit_code=code)
         if truncated:
-            return "unknown", None, "test_process", False, None
-        outcome, valid_xml = parse_junit(junit)
-        if code == 0 and valid_xml and outcome == "passed":
-            return "passed", None, "test_process", False, None
-        category, state = classify_failure(captured)
-        if outcome == "test_skipped" or outcome == "unknown":
+            outcome, identity = parse_junit(junit)
+            _category, state = classify_failure(diagnostic_text)
+            return DiagnosticResult("unknown", state, "test_process", False, None, identity,
+                                    safe_exception_class(diagnostic_text), code, True)
+        outcome, identity = parse_junit(junit)
+        if code == 0 and identity == "target" and outcome == "passed":
+            return DiagnosticResult("passed", None, "test_process", False, None, identity,
+                                    exit_code=code, capture_truncated=False)
+        category, state = classify_failure(diagnostic_text)
+        if outcome == "test_skipped":
             category = outcome
         elif outcome == "assertion_failure" and category == "unclassified_exception":
             category = "assertion_failure"
-        location = safe_location(captured, source_root)
-        return category, state, "test_process", False, location
+        location = safe_location(diagnostic_text, source_root)
+        return DiagnosticResult(category, state, "test_process", False, location, identity,
+                                safe_exception_class(diagnostic_text), code, False)
 
 
 def main() -> int:
     if len(sys.argv) != 2:
         raise SystemExit("usage: ci482_native_mysql_diagnostic.py SOURCE_ROOT")
     try:
-        category, sqlstate, stage, timeout, location = run(Path(sys.argv[1]))
-        print(evidence_line(stage=stage, category=category, sqlstate=sqlstate,
-                            timeout=timeout, location=location,
-                            test_identity="ScreenerVersionAllocationConcurrencyTest"))
-        return 0 if category == "passed" else 1
+        result = run(Path(sys.argv[1]))
+        print(evidence_line(stage=result.stage, category=result.category, sqlstate=result.sqlstate,
+                            timeout=result.timeout, location=result.location,
+                            test_identity="ScreenerVersionAllocationConcurrencyTest",
+                            junit_identity=result.junit_identity,
+                            exception_class=result.exception_class, exit_code=result.exit_code,
+                            capture_truncated=result.capture_truncated))
+        return 0 if result.category == "passed" else 1
     except (ValueError, OSError):
         print(evidence_line(stage="preflight", category="preflight_failed", sqlstate=None,
                             timeout=False, location=None,
-                            test_identity="ScreenerVersionAllocationConcurrencyTest"))
+                            test_identity="ScreenerVersionAllocationConcurrencyTest",
+                            junit_identity="missing"))
         return 2
 
 

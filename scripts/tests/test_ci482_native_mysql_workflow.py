@@ -16,6 +16,15 @@ class NativeMysqlWorkflowTests(unittest.TestCase):
         self.assertEqual(set(WORKFLOW["jobs"]), {"isolated-native-mysql-diagnostic"})
         job = WORKFLOW["jobs"]["isolated-native-mysql-diagnostic"]
         self.assertEqual(job["services"]["mysql"]["image"], "mysql:8.4")
+        canonical = yaml.load((ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)
+        canonical_backend = canonical["jobs"]["backend"]
+        diagnostic_php = next(step["with"] for step in job["steps"]
+                              if step.get("name") == "Set up PHP")
+        canonical_php = next(step["with"] for step in canonical_backend["steps"]
+                             if step.get("name") == "Set up PHP")
+        self.assertEqual(diagnostic_php["php-version"], canonical_php["php-version"])
+        self.assertEqual(diagnostic_php["extensions"], canonical_php["extensions"])
+        self.assertEqual(diagnostic_php["tools"], canonical_php["tools"])
         self.assertEqual(job["env"]["STOX_DIAGNOSTIC_SOURCE_SHA"], "8bd0e92db1c1b18f65387a59472fccd574e9f1ac")
         self.assertEqual(job["env"]["DB_HOST"], "127.0.0.1")
         self.assertEqual(job["env"]["DB_DATABASE"], "lidoportfolio_ci")
@@ -30,6 +39,12 @@ class NativeMysqlWorkflowTests(unittest.TestCase):
         self.assertFalse(any("secrets." in str(step) or "deploy" in step.get("name", "").casefold()
                              for step in steps))
         self.assertTrue(all(not step.get("uses", "").startswith("actions/upload-artifact") for step in steps))
+        source = (ROOT / "scripts/ci482_native_mysql_diagnostic.py").read_text()
+        for setup_step in ("check-platform-reqs", '"composer", "install"', "key:generate",
+                           "config:clear", "migrate:fresh", "--seed"):
+            self.assertIn(setup_step, source)
+        self.assertIn('"migrate:fresh", "--seed", "--force"', source)
+        self.assertIn("SELECT VERSION(), DATABASE()", source)
 
     def test_trusted_canonical_workflow_is_not_rewritten_by_this_route(self):
         canonical = (ROOT / ".github/workflows/ci.yml").read_text()

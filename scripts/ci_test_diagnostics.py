@@ -10,7 +10,7 @@ MAX_CAPTURE_BYTES = 256 * 1024
 CATEGORIES = frozenset({
     "passed", "unknown", "assertion_failure", "database_exception", "deadlock",
     "lock_wait_timeout", "process_timeout", "test_skipped",
-    "unclassified_exception", "preflight_failed",
+    "unclassified_exception", "preflight_failed", "process_start_failed",
 })
 STAGES = frozenset({"preflight", "dependency_setup", "schema_setup", "test_process", "unknown"})
 SQLSTATE_RE = re.compile(r"(?i)SQLSTATE\s*(?:\[([^\]]*)\]|[:= ]+([A-Z0-9]{5})\b)")
@@ -23,6 +23,25 @@ CATEGORY_MARKERS = (
     ("testskipped", "test_skipped"),
     ("pdoexception", "database_exception"),
     ("queryexception", "database_exception"),
+)
+EXCEPTION_CLASSES = {
+    "pdoexception": "PDOException",
+    "illuminate\\database\\queryexception": "QueryException",
+    "illuminate\\database\\deadlockexception": "DeadlockException",
+    "illuminate\\database\\lockwaittimeoutexception": "LockWaitTimeoutException",
+    "typeerror": "TypeError",
+    "error": "Error",
+    "parseerror": "ParseError",
+    "errorexception": "ErrorException",
+    "reflectionexception": "ReflectionException",
+    "phpunit\\framework\\assertionfailederror": "AssertionFailedError",
+    "phpunit\\framework\\skippedtesterror": "SkippedTestError",
+    "phpunit\\framework\\exception": "Exception",
+    "symfony\\component\\errorhandler\\error\\fatalerror": "FatalError",
+}
+EXCEPTION_RE = re.compile(
+    r"(?:(?:Uncaught|Caused by:)\s+)?"
+    r"((?:[A-Za-z_][A-Za-z0-9_]*\\)*[A-Za-z_][A-Za-z0-9_]*(?:Exception|Error))(?=[:\s])"
 )
 SAFE_PATH_PREFIXES = ("app/tests/", "app/scripts/", "scripts/", "tests/", "ai-runtime/tests/")
 
@@ -41,6 +60,16 @@ def classify_failure(output: str) -> tuple[str, str | None]:
         else:
             states.add(candidate)
     return category, next(iter(states)) if len(states) == 1 and not malformed else None
+
+
+def safe_exception_class(output: str) -> str | None:
+    """Return one allowlisted exception label, never a source-provided class name."""
+    classes = {
+        EXCEPTION_CLASSES[match.group(1).casefold()]
+        for match in EXCEPTION_RE.finditer(output)
+        if match.group(1).casefold() in EXCEPTION_CLASSES
+    }
+    return next(iter(classes)) if len(classes) == 1 else None
 
 
 def safe_location(output: str, repository_root: Path) -> str | None:
@@ -71,12 +100,18 @@ def safe_location(output: str, repository_root: Path) -> str | None:
 
 
 def evidence_line(*, stage: str | None, category: str | None, sqlstate: str | None,
-                  timeout: bool | None, location: str | None, test_identity: str | None = None) -> str:
+                  timeout: bool | None, location: str | None, test_identity: str | None = None,
+                  junit_identity: str | None = None, exception_class: str | None = None,
+                  exit_code: int | None = None, capture_truncated: bool | None = None) -> str:
     safe_stage = stage if stage in STAGES else "unknown"
     safe_category = category if category in CATEGORIES else "unknown"
     safe_test = test_identity if test_identity and re.fullmatch(r"[A-Za-z0-9_]{1,100}", test_identity) else "unknown"
+    safe_identity = junit_identity if junit_identity in {"target", "missing", "ambiguous", "unknown"} else "unknown"
+    safe_exception = exception_class if exception_class in set(EXCEPTION_CLASSES.values()) else "unknown"
     safe_state = sqlstate.upper() if sqlstate and re.fullmatch(r"[0-9A-Z]{5}", sqlstate.upper()) else "unknown"
     safe_timeout = "true" if timeout is True else "false" if timeout is False else "unknown"
+    safe_truncated = "true" if capture_truncated is True else "false" if capture_truncated is False else "unknown"
+    safe_exit = str(exit_code) if isinstance(exit_code, int) and not isinstance(exit_code, bool) and -255 <= exit_code <= 255 else "unknown"
     safe_location = "unknown"
     if location:
         path, sep, raw_line = location.rpartition(":")
@@ -85,5 +120,6 @@ def evidence_line(*, stage: str | None, category: str | None, sqlstate: str | No
                 and raw_line.isdigit() and 1 <= int(raw_line) <= 1_000_000
                 and re.fullmatch(r"[A-Za-z0-9_./-]+", path)):
             safe_location = location
-    return (f"test={safe_test} stage={safe_stage} category={safe_category} sqlstate={safe_state} "
-            f"timeout={safe_timeout} location={safe_location}")
+    return (f"test={safe_test} identity={safe_identity} stage={safe_stage} category={safe_category} "
+            f"exception={safe_exception} sqlstate={safe_state} timeout={safe_timeout} truncated={safe_truncated} "
+            f"exit_code={safe_exit} location={safe_location}")
