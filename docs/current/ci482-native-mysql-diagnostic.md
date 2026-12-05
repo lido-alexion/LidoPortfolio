@@ -36,6 +36,15 @@ checks the checked-out commit and SHA-256 manifest of every tracked source file
 before preparation, before PHPUnit, and after PHPUnit. Dirty tracked files or
 unexpected untracked files fail the run.
 
+Before test execution, the helper runs the pinned PHPUnit binary with the same
+configuration, fixed file, and class filter in `--list-tests` mode. This
+bounded preflight proves whether the target class was selected and separates
+recognized CLI, configuration, bootstrap, and discovery failures. It emits no
+test names or captured output. The real invocation then uses the same config,
+file, and filter and adds only the temporary JUnit path. Both invoke PHP with
+the canonical 512 MiB CLI memory limit while restricting selection to this
+one class.
+
 Success comes from PHPUnit JUnit XML: at least one case must be reported, the
 declared and parsed case counts must agree, each case must belong to the exact
 target class, and there must be no skipped, failed, or errored case. Stdout
@@ -46,7 +55,7 @@ variables. Raw output stays in bounded process buffers and is never printed or
 uploaded. A result emits one fixed-vocabulary line:
 
 ```text
-test=ScreenerVersionAllocationConcurrencyTest identity=<target|missing|ambiguous|unknown> stage=<allowlist|unknown> category=<allowlist|unknown> exception=<allowlisted class|unknown> sqlstate=<five chars|unknown> timeout=<true|false|unknown> truncated=<true|false|unknown> exit_code=<integer|unknown> location=<safe repo path:line|unknown>
+test=ScreenerVersionAllocationConcurrencyTest identity=<target|missing|ambiguous|unknown> stage=<allowlist|unknown> category=<allowlist|unknown> exception=<allowlisted class|unknown> sqlstate=<five chars|unknown> timeout=<true|false|unknown> truncated=<true|false|unknown> exit_code=<integer|unknown> location=<safe repo path:line|unknown> phpunit_event=<target_discovery|test_execution|unknown> target_discovery=<confirmed|missing|unknown>
 ```
 
 The `test` field identifies the requested fixed class. `identity` separately
@@ -55,6 +64,8 @@ ambiguous/malformed evidence, or could not establish identity. A missing JUnit
 file no longer erases a recognizable startup exception category. Exception
 class names are reduced through a fixed allowlist, SQLSTATE is emitted only
 when exactly one valid value exists, and the child exit code is retained.
+`target_discovery=confirmed` means PHPUnit selected the class during preflight;
+only `identity=target` means JUnit proves that a target case actually ran.
 The capture truncation flag distinguishes incomplete output from a missing or
 ambiguous JUnit receipt. JUnit error fields and process output stay private and
 bounded. A stack location is emitted only when exactly one captured location
@@ -80,8 +91,9 @@ or establish production acceptance.
 
 Offline tests cover workflow shape and permissions, source and DB identity
 guards, child environment filtering, JUnit outcome and identity parsing,
-startup failures without JUnit, allowlisted structured exception receipts,
-bounded diagnostics, and secret-disclosure attempts. The database-version
+PHPUnit CLI/configuration/bootstrap/discovery failures without JUnit,
+allowlisted structured event receipts, bounded diagnostics, and synthetic
+secret-disclosure and artifact-retention attempts. The database-version
 probe is tested with synthetic process results; these tests do not connect to
 MySQL. Hosted execution is intentionally left to the parent review after this
 diagnostic-only diff is accepted for review.

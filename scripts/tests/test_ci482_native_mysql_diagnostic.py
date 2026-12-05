@@ -150,7 +150,8 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                                                 exit_code=255, capture_truncated=False),
                          "test=ScreenerVersionAllocationConcurrencyTest identity=missing stage=test_process "
                          "category=database_exception exception=PDOException sqlstate=40001 timeout=false "
-                         "truncated=false exit_code=255 location=unknown")
+                         "truncated=false exit_code=255 location=unknown phpunit_event=unknown "
+                         "target_discovery=unknown")
         for output in ("SQLSTATE[40001] SQLSTATE[HY000]", "SQLSTATE[123]", "SQLSTATE[]"):
             self.assertIsNone(contract.classify_failure(output)[1])
         line = contract.evidence_line(stage="raw", category="secret", sqlstate="123",
@@ -159,7 +160,91 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                                       exception_class="SecretLeakingException", exit_code=999)
         self.assertEqual(line, "test=KnownClass identity=ambiguous stage=unknown category=unknown "
                          "exception=unknown sqlstate=unknown timeout=unknown truncated=unknown "
-                         "exit_code=unknown location=unknown")
+                         "exit_code=unknown location=unknown phpunit_event=unknown target_discovery=unknown")
+
+    def test_phpunit_startup_categories_and_event_fields_are_allowlisted(self):
+        samples = (
+            ("PHPUnit Unknown option --bad-option secret=token", "phpunit_cli_error"),
+            ("Could not read configuration file /private/path/phpunit.xml secret=token",
+             "phpunit_configuration_error"),
+            ("Error while loading bootstrap file: auth-token=hidden", "phpunit_bootstrap_error"),
+            ("Test file not found /runner/private/Test.php", "test_discovery_error"),
+        )
+        for raw, expected in samples:
+            with self.subTest(expected=expected):
+                self.assertEqual(contract.classify_phpunit_startup(raw), expected)
+                receipt = contract.evidence_line(
+                    stage="preflight", category=expected, sqlstate=None, timeout=False,
+                    location=None, test_identity="ScreenerVersionAllocationConcurrencyTest",
+                    junit_identity="missing", exit_code=2, phpunit_event="target_discovery",
+                    target_discovery="missing",
+                )
+                self.assertNotIn("token", receipt)
+                self.assertNotIn("hidden", receipt)
+                self.assertNotIn("/private", receipt)
+                self.assertIn("phpunit_event=target_discovery", receipt)
+                self.assertIn("target_discovery=missing", receipt)
+
+        with patch.object(diagnostic, "_bounded_capture", return_value=(
+            2, "Could not read configuration file /private/phpunit.xml token=hidden", False, False
+        )):
+            result = diagnostic._phpunit_discovery(Path("/isolated/app"), {})
+        self.assertEqual(result.category, "phpunit_configuration_error")
+        self.assertEqual(result.exit_code, 2)
+        self.assertEqual(result.junit_identity, "missing")
+        receipt = contract.evidence_line(
+            stage=result.stage, category=result.category, sqlstate=result.sqlstate,
+            timeout=result.timeout, location=result.location, junit_identity=result.junit_identity,
+            exit_code=result.exit_code, phpunit_event=result.phpunit_event,
+            target_discovery=result.target_discovery,
+        )
+        self.assertNotIn("/private", receipt)
+        self.assertNotIn("hidden", receipt)
+
+    def test_discovery_requires_the_pinned_class_test_list_entry(self):
+        expected = " - " + diagnostic.TARGET_CLASS + "::test_synthetic\n"
+        self.assertTrue(diagnostic._target_was_discovered("Available tests:\n" + expected))
+        self.assertFalse(diagnostic._target_was_discovered(
+            "Available tests:\n - Tests\\Feature\\OtherTest::test_synthetic\n"))
+        self.assertFalse(diagnostic._target_was_discovered(
+            "secret=" + diagnostic.TARGET_CLASS + "::test_synthetic\n"))
+
+    def test_exit_two_without_junit_stays_missing_and_never_persists_raw_output(self):
+        raw = "PHPUnit Unknown option --private-option secret=not-for-artifact"
+        with tempfile.TemporaryDirectory() as temp:
+            class RetainedTemporaryDirectory:
+                def __init__(self, **_kwargs):
+                    pass
+
+                def __enter__(self):
+                    return temp
+
+                def __exit__(self, *_args):
+                    return False
+
+            with patch.object(diagnostic, "validate_hosted_identity"), patch.object(
+                diagnostic, "validate_source", return_value="snapshot"
+            ), patch.object(diagnostic, "validate_database_environment"), patch.object(
+                diagnostic, "_prepare", return_value=None
+            ), patch.object(diagnostic.tempfile, "TemporaryDirectory", RetainedTemporaryDirectory), patch.object(
+                diagnostic, "_bounded_capture", side_effect=[
+                    (0, "Available tests:\n - " + diagnostic.TARGET_CLASS + "::test_synthetic\n", False, False),
+                    (2, raw, False, False),
+                ]
+            ):
+                result = diagnostic.run(Path("/isolated/source"), hosted_env())
+            self.assertEqual(result.category, "phpunit_cli_error")
+            self.assertEqual(result.exit_code, 2)
+            self.assertEqual(result.junit_identity, "missing")
+            self.assertEqual(result.target_discovery, "confirmed")
+            receipt = contract.evidence_line(
+                stage=result.stage, category=result.category, sqlstate=result.sqlstate,
+                timeout=result.timeout, location=result.location, junit_identity=result.junit_identity,
+                exit_code=result.exit_code, phpunit_event=result.phpunit_event,
+                target_discovery=result.target_discovery,
+            )
+            self.assertNotIn("not-for-artifact", receipt)
+            self.assertEqual([path for path in Path(temp).rglob("*") if path.is_file()], [])
 
     def test_adversarial_startup_output_becomes_safe_structured_receipt(self):
         secret = "db-password=super-secret"
@@ -205,17 +290,37 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
 
     def test_phpunit_early_startup_failure_keeps_classification_without_junit(self):
         raw = "Uncaught PDOException: SQLSTATE[HY000] password=secret-value"
-        with patch.object(diagnostic, "validate_hosted_identity"), patch.object(
-            diagnostic, "validate_source", return_value="snapshot"
-        ), patch.object(diagnostic, "validate_database_environment"), patch.object(
-            diagnostic, "_prepare", return_value=None
-        ), patch.object(diagnostic, "_bounded_capture", return_value=(255, raw, False, False)):
-            result = diagnostic.run(Path("/isolated/source"), hosted_env())
+        with tempfile.TemporaryDirectory() as temp:
+            class RetainedTemporaryDirectory:
+                def __init__(self, **_kwargs):
+                    pass
+
+                def __enter__(self):
+                    return temp
+
+                def __exit__(self, *_args):
+                    return False
+
+            with patch.object(diagnostic, "validate_hosted_identity"), patch.object(
+                diagnostic, "validate_source", return_value="snapshot"
+            ), patch.object(diagnostic, "validate_database_environment"), patch.object(
+                diagnostic, "_prepare", return_value=None
+            ), patch.object(diagnostic.tempfile, "TemporaryDirectory", RetainedTemporaryDirectory), patch.object(
+                diagnostic, "_bounded_capture", side_effect=[
+                    (0, "Available tests:\n - " + diagnostic.TARGET_CLASS + "::test_synthetic\n", False, False),
+                    (255, raw, False, False),
+                ]
+            ):
+                result = diagnostic.run(Path("/isolated/source"), hosted_env())
+            retained_files = [path for path in Path(temp).rglob("*") if path.is_file()]
+            self.assertEqual(retained_files, [])
         self.assertEqual(result.category, "database_exception")
         self.assertEqual(result.sqlstate, "HY000")
         self.assertEqual(result.junit_identity, "missing")
         self.assertEqual(result.exception_class, "PDOException")
         self.assertEqual(result.exit_code, 255)
+        self.assertEqual(result.phpunit_event, "test_execution")
+        self.assertEqual(result.target_discovery, "confirmed")
         receipt = contract.evidence_line(
             stage=result.stage, category=result.category, sqlstate=result.sqlstate,
             timeout=result.timeout, location=result.location, junit_identity=result.junit_identity,
@@ -271,7 +376,10 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
         ), patch.object(diagnostic, "validate_database_environment"), patch.object(
             diagnostic, "_prepare", return_value=None
         ), patch.object(diagnostic, "parse_junit", return_value=("passed", "target")), patch.object(
-            diagnostic, "_bounded_capture", return_value=(0, "arbitrary stdout", False, False)
+            diagnostic, "_bounded_capture", side_effect=[
+                (0, "Available tests:\n - " + diagnostic.TARGET_CLASS + "::test_synthetic\n", False, False),
+                (0, "arbitrary stdout", False, False),
+            ]
         ) as execute:
             # Avoid a real temp directory path while exercising command construction.
             with patch.object(diagnostic.tempfile, "TemporaryDirectory") as temp_dir:
@@ -279,10 +387,17 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                 result = diagnostic.run(source, hosted_env())
         self.assertEqual(result, diagnostic.DiagnosticResult(
             "passed", None, "test_process", False, None, "target", exit_code=0,
-            capture_truncated=False,
+            capture_truncated=False, phpunit_event="test_execution", target_discovery="confirmed",
         ))
-        self.assertEqual(execute.call_args.args[0][-2:], [diagnostic.TARGET_FILE,
-                                                         "--filter=ScreenerVersionAllocationConcurrencyTest"])
+        discovery_command = execute.call_args_list[0].args[0]
+        self.assertEqual(discovery_command[:4], diagnostic.PHPUNIT_COMMAND)
+        self.assertIn("--list-tests", discovery_command)
+        command = execute.call_args_list[1].args[0]
+        self.assertEqual(command[:4], diagnostic.PHPUNIT_COMMAND)
+        self.assertEqual(command[-2:], [diagnostic.TARGET_FILE,
+                                        "--filter=ScreenerVersionAllocationConcurrencyTest"])
+        self.assertNotIn("--list-tests", command)
+        self.assertEqual(execute.call_count, 2)
 
 
 if __name__ == "__main__":

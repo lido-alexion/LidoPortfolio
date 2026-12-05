@@ -15,7 +15,8 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
 from ci_test_diagnostics import (
-    MAX_CAPTURE_BYTES, classify_failure, evidence_line, safe_exception_class, safe_location,
+    MAX_CAPTURE_BYTES, classify_failure, classify_phpunit_startup, evidence_line,
+    safe_exception_class, safe_location,
 )
 
 
@@ -26,6 +27,7 @@ TARGET_FILE = "tests/Feature/ScreenerVersionAllocationConcurrencyTest.php"
 TARGET_CLASS = r"Tests\Feature\ScreenerVersionAllocationConcurrencyTest"
 MAX_RUNTIME_SECONDS = 120
 MAX_JUNIT_BYTES = 2 * 1024 * 1024
+PHPUNIT_COMMAND = ["php", "-d", "memory_limit=512M", "vendor/bin/phpunit"]
 CHILD_ENV_KEYS = (
     "PATH", "HOME", "TMPDIR", "TEMP", "TMP", "SYSTEMROOT", "COMSPEC", "LANG", "LC_ALL", "CI",
     "COMPOSER_HOME", "COMPOSER_CACHE_DIR", "APP_ENV", "APP_KEY", "APP_DEBUG", "DB_CONNECTION",
@@ -45,6 +47,8 @@ class DiagnosticResult:
     exception_class: str | None = None
     exit_code: int | None = None
     capture_truncated: bool | None = None
+    phpunit_event: str | None = None
+    target_discovery: str | None = None
 
 
 def child_environment(env: dict[str, str]) -> dict[str, str]:
@@ -280,6 +284,38 @@ def junit_failure_details(path: Path) -> str:
     return "\n".join(pieces)[:MAX_CAPTURE_BYTES]
 
 
+def _target_was_discovered(output: str) -> bool:
+    """Accept only PHPUnit's test-list entries for the pinned class."""
+    class_token = re.escape(TARGET_CLASS)
+    return re.search(rf"(?m)^\s*-\s+{class_token}::[A-Za-z_][A-Za-z0-9_]*\s*$", output) is not None
+
+
+def _phpunit_discovery(app_dir: Path, env: dict[str, str]) -> DiagnosticResult | None:
+    """Exercise PHPUnit config/bootstrap and confirm its filter selects this class."""
+    command = [*PHPUNIT_COMMAND, "--no-coverage", "--configuration", "phpunit.xml",
+               "--list-tests", TARGET_FILE, "--filter=ScreenerVersionAllocationConcurrencyTest"]
+    code, captured, timed_out, truncated = _bounded_capture(command, app_dir, env, 30)
+    if timed_out:
+        return DiagnosticResult("process_timeout", None, "preflight", True, None, "missing",
+                                exit_code=code, capture_truncated=truncated,
+                                phpunit_event="target_discovery", target_discovery="unknown")
+    if code is None:
+        return DiagnosticResult("process_start_failed", None, "preflight", False, None, "missing",
+                                phpunit_event="target_discovery", target_discovery="unknown")
+    if truncated:
+        return DiagnosticResult("unknown", None, "preflight", False, None, "missing",
+                                safe_exception_class(captured), code, True,
+                                "target_discovery", "unknown")
+    discovered = _target_was_discovered(captured)
+    if code != 0 or not discovered:
+        startup_category = classify_phpunit_startup(captured)
+        category = startup_category or ("test_discovery_error" if code == 0 else "phpunit_cli_error")
+        return DiagnosticResult(category, None, "preflight", False, None, "missing",
+                                safe_exception_class(captured), code, False,
+                                "target_discovery", "confirmed" if discovered else "missing")
+    return None
+
+
 def run(source_root: Path, env: dict[str, str] | None = None) -> DiagnosticResult:
     environment = dict(os.environ if env is None else env)
     validate_hosted_identity(environment)
@@ -291,38 +327,50 @@ def run(source_root: Path, env: dict[str, str] | None = None) -> DiagnosticResul
     validate_source(source_root, source_digest)
     if prepared is not None:
         return prepared
+    discovery_error = _phpunit_discovery(app_dir, test_env)
+    validate_source(source_root, source_digest)
+    if discovery_error is not None:
+        return discovery_error
     with tempfile.TemporaryDirectory(prefix="stox-ci482-junit-") as temp_dir:
         junit = Path(temp_dir) / "phpunit.xml"
-        command = ["vendor/bin/phpunit", "--no-coverage", "--configuration", "phpunit.xml",
+        command = [*PHPUNIT_COMMAND, "--no-coverage", "--configuration", "phpunit.xml",
                    "--log-junit", str(junit), TARGET_FILE,
                    "--filter=ScreenerVersionAllocationConcurrencyTest"]
         code, captured, timed_out, truncated = _bounded_capture(command, app_dir, test_env, MAX_RUNTIME_SECONDS)
         validate_source(source_root, source_digest)
         if timed_out:
             return DiagnosticResult("process_timeout", None, "test_process", True, None, "unknown",
-                                    exit_code=code, capture_truncated=truncated)
+                                    exit_code=code, capture_truncated=truncated,
+                                    phpunit_event="test_execution", target_discovery="confirmed")
         xml_details = junit_failure_details(junit)
         diagnostic_text = captured + "\n" + xml_details
         if code is None:
             return DiagnosticResult("process_start_failed", None, "test_process", False, None,
-                                    "missing", exit_code=code)
+                                    "missing", exit_code=code, phpunit_event="test_execution",
+                                    target_discovery="confirmed")
         if truncated:
             outcome, identity = parse_junit(junit)
             _category, state = classify_failure(diagnostic_text)
             return DiagnosticResult("unknown", state, "test_process", False, None, identity,
-                                    safe_exception_class(diagnostic_text), code, True)
+                                    safe_exception_class(diagnostic_text), code, True,
+                                    "test_execution", "confirmed")
         outcome, identity = parse_junit(junit)
         if code == 0 and identity == "target" and outcome == "passed":
             return DiagnosticResult("passed", None, "test_process", False, None, identity,
-                                    exit_code=code, capture_truncated=False)
+                                    exit_code=code, capture_truncated=False,
+                                    phpunit_event="test_execution", target_discovery="confirmed")
         category, state = classify_failure(diagnostic_text)
+        startup_category = classify_phpunit_startup(diagnostic_text) if identity == "missing" else None
+        if startup_category is not None:
+            category = startup_category
         if outcome == "test_skipped":
             category = outcome
         elif outcome == "assertion_failure" and category == "unclassified_exception":
             category = "assertion_failure"
         location = safe_location(diagnostic_text, source_root)
         return DiagnosticResult(category, state, "test_process", False, location, identity,
-                                safe_exception_class(diagnostic_text), code, False)
+                                safe_exception_class(diagnostic_text), code, False,
+                                "test_execution", "confirmed")
 
 
 def main() -> int:
@@ -335,7 +383,9 @@ def main() -> int:
                             test_identity="ScreenerVersionAllocationConcurrencyTest",
                             junit_identity=result.junit_identity,
                             exception_class=result.exception_class, exit_code=result.exit_code,
-                            capture_truncated=result.capture_truncated))
+                            capture_truncated=result.capture_truncated,
+                            phpunit_event=result.phpunit_event,
+                            target_discovery=result.target_discovery))
         return 0 if result.category == "passed" else 1
     except (ValueError, OSError):
         print(evidence_line(stage="preflight", category="preflight_failed", sqlstate=None,

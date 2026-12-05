@@ -11,6 +11,8 @@ CATEGORIES = frozenset({
     "passed", "unknown", "assertion_failure", "database_exception", "deadlock",
     "lock_wait_timeout", "process_timeout", "test_skipped",
     "unclassified_exception", "preflight_failed", "process_start_failed",
+    "phpunit_cli_error", "phpunit_configuration_error", "phpunit_bootstrap_error",
+    "test_discovery_error",
 })
 STAGES = frozenset({"preflight", "dependency_setup", "schema_setup", "test_process", "unknown"})
 SQLSTATE_RE = re.compile(r"(?i)SQLSTATE\s*(?:\[([^\]]*)\]|[:= ]+([A-Z0-9]{5})\b)")
@@ -62,6 +64,26 @@ def classify_failure(output: str) -> tuple[str, str | None]:
     return category, next(iter(states)) if len(states) == 1 and not malformed else None
 
 
+def classify_phpunit_startup(output: str) -> str | None:
+    """Classify known PHPUnit startup failures without retaining their messages."""
+    folded = output.casefold()
+    markers = (
+        ("phpunit_cli_error", ("unknown option", "option does not exist", "too many arguments",
+                               "not enough arguments", "invalid argument")),
+        ("phpunit_configuration_error", ("cannot load configuration", "could not read configuration",
+                                          "configuration file does not exist", "invalid configuration file",
+                                          "not a valid phpunit configuration")),
+        ("phpunit_bootstrap_error", ("error while loading bootstrap", "failed opening required",
+                                     "failed to open stream", "bootstrap error")),
+        ("test_discovery_error", ("no tests executed", "no tests found", "class not found",
+                                  "test file not found", "does not exist", "cannot be found")),
+    )
+    for category, phrases in markers:
+        if any(phrase in folded for phrase in phrases):
+            return category
+    return None
+
+
 def safe_exception_class(output: str) -> str | None:
     """Return one allowlisted exception label, never a source-provided class name."""
     classes = {
@@ -102,7 +124,8 @@ def safe_location(output: str, repository_root: Path) -> str | None:
 def evidence_line(*, stage: str | None, category: str | None, sqlstate: str | None,
                   timeout: bool | None, location: str | None, test_identity: str | None = None,
                   junit_identity: str | None = None, exception_class: str | None = None,
-                  exit_code: int | None = None, capture_truncated: bool | None = None) -> str:
+                  exit_code: int | None = None, capture_truncated: bool | None = None,
+                  phpunit_event: str | None = None, target_discovery: str | None = None) -> str:
     safe_stage = stage if stage in STAGES else "unknown"
     safe_category = category if category in CATEGORIES else "unknown"
     safe_test = test_identity if test_identity and re.fullmatch(r"[A-Za-z0-9_]{1,100}", test_identity) else "unknown"
@@ -112,6 +135,8 @@ def evidence_line(*, stage: str | None, category: str | None, sqlstate: str | No
     safe_timeout = "true" if timeout is True else "false" if timeout is False else "unknown"
     safe_truncated = "true" if capture_truncated is True else "false" if capture_truncated is False else "unknown"
     safe_exit = str(exit_code) if isinstance(exit_code, int) and not isinstance(exit_code, bool) and -255 <= exit_code <= 255 else "unknown"
+    safe_event = phpunit_event if phpunit_event in {"target_discovery", "test_execution"} else "unknown"
+    safe_discovery = target_discovery if target_discovery in {"confirmed", "missing", "unknown"} else "unknown"
     safe_location = "unknown"
     if location:
         path, sep, raw_line = location.rpartition(":")
@@ -122,4 +147,5 @@ def evidence_line(*, stage: str | None, category: str | None, sqlstate: str | No
             safe_location = location
     return (f"test={safe_test} identity={safe_identity} stage={safe_stage} category={safe_category} "
             f"exception={safe_exception} sqlstate={safe_state} timeout={safe_timeout} truncated={safe_truncated} "
-            f"exit_code={safe_exit} location={safe_location}")
+            f"exit_code={safe_exit} location={safe_location} phpunit_event={safe_event} "
+            f"target_discovery={safe_discovery}")
