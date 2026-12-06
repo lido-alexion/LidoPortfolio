@@ -10,7 +10,7 @@ MAX_CAPTURE_BYTES = 256 * 1024
 CATEGORIES = frozenset({
     "passed", "unknown", "assertion_failure", "database_exception", "deadlock",
     "lock_wait_timeout", "process_timeout", "test_skipped",
-    "child_process_exception",
+    "child_process_exception", "validation_exception",
     "unclassified_exception", "preflight_failed", "process_start_failed",
     "phpunit_cli_error", "phpunit_configuration_error", "phpunit_bootstrap_error",
     "test_discovery_error",
@@ -34,6 +34,7 @@ EXCEPTION_CLASSES = {
     "illuminate\\database\\queryexception": "QueryException",
     "illuminate\\database\\deadlockexception": "DeadlockException",
     "illuminate\\database\\lockwaittimeoutexception": "LockWaitTimeoutException",
+    "illuminate\\validation\\validationexception": "ValidationException",
     "typeerror": "TypeError",
     "parseerror": "ParseError",
     "errorexception": "ErrorException",
@@ -118,6 +119,8 @@ def category_for_exception(exception_class: str | None, evidence: str = "") -> s
     """Classify structured target exception evidence with a conservative fallback."""
     if exception_class in CHILD_PROCESS_CLASSES:
         return "child_process_exception"
+    if exception_class == "ValidationException":
+        return "validation_exception"
     if exception_class == "DeadlockException" or "deadlock found" in evidence.casefold():
         return "deadlock"
     if exception_class == "LockWaitTimeoutException" or "lock wait timeout" in evidence.casefold():

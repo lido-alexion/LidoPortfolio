@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import sys
 import tempfile
 import subprocess
@@ -33,7 +34,7 @@ def junit(*, classname=None, skipped=False, failed=False, tests=1):
     classname = classname or diagnostic.TARGET_CLASS
     root = ET.Element("testsuite", tests=str(tests), failures=str(int(failed)), errors="0", skipped=str(int(skipped)))
     for index in range(tests):
-        case = ET.SubElement(root, "testcase", classname=classname, name=f"testCase{index}")
+        case = ET.SubElement(root, "testcase", classname=classname.replace("\\", "."), name=f"testCase{index}")
         if skipped:
             ET.SubElement(case, "skipped")
         if failed:
@@ -100,7 +101,7 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
             root = ET.Element("testsuites")
             outer = ET.SubElement(root, "testsuite", tests="1", errors="0", failures="0", skipped="0")
             inner = ET.SubElement(outer, "testsuite", tests="1", errors="0", failures="0", skipped="0")
-            case = ET.SubElement(inner, "testcase", classname=diagnostic.TARGET_CLASS, name="testKnownFailure")
+            case = ET.SubElement(inner, "testcase", classname=diagnostic.TARGET_CLASS.replace("\\", "."), name="testKnownFailure")
             path.write_bytes(ET.tostring(root))
             self.assertEqual(diagnostic.parse_junit(path), ("passed", "target"))
             outer.set("tests", "2")
@@ -131,7 +132,7 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
             path.write_bytes(junit(tests=0))
             self.assertEqual(diagnostic.parse_junit(path), ("unknown", "missing"))
             mixed = ET.Element("testsuite", tests="2")
-            ET.SubElement(mixed, "testcase", classname=diagnostic.TARGET_CLASS, name="target")
+            ET.SubElement(mixed, "testcase", classname=diagnostic.TARGET_CLASS.replace("\\", "."), name="target")
             ET.SubElement(mixed, "testcase", classname="Tests\\Feature\\OtherTest", name="other")
             path.write_bytes(ET.tostring(mixed))
             self.assertEqual(diagnostic.parse_junit(path), ("unknown", "ambiguous"))
@@ -146,7 +147,7 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "result.xml"
             root = ET.Element("testsuite", tests="1")
-            case = ET.SubElement(root, "testcase", classname=diagnostic.TARGET_CLASS, name="case")
+            case = ET.SubElement(root, "testcase", classname=diagnostic.TARGET_CLASS.replace("\\", "."), name="case")
             ET.SubElement(case, "error", type="PDOException", message="SQLSTATE[HY000] secret=hidden")
             path.write_bytes(ET.tostring(root))
             details = diagnostic.junit_failure_details(path)
@@ -165,7 +166,7 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "result.xml"
             root = ET.Element("testsuite", tests="1", errors="1", failures="0", skipped="0")
-            case = ET.SubElement(root, "testcase", classname=diagnostic.TARGET_CLASS, name="testTarget")
+            case = ET.SubElement(root, "testcase", classname=diagnostic.TARGET_CLASS.replace("\\", "."), name="testTarget")
             ET.SubElement(case, "error", type="Error", message=(
                 "control says PDOException /home/runner/private.php:12\n"
                 "at /outside/vendor.php:4\n"
@@ -220,7 +221,7 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
         def native_process(command, *_args):
             junit_path = Path(command[command.index("--log-junit") + 1])
             root = ET.Element("testsuite", tests="1", errors="1", failures="0", skipped="0")
-            case = ET.SubElement(root, "testcase", classname=diagnostic.TARGET_CLASS, name="testTarget")
+            case = ET.SubElement(root, "testcase", classname=diagnostic.TARGET_CLASS.replace("\\", "."), name="testTarget")
             ET.SubElement(case, "error", type="Error", message="target-side failure without SQLSTATE")
             junit_path.write_bytes(ET.tostring(root))
             return 2, "PDOException SQLSTATE[40001] control-only contamination", False, False
@@ -503,15 +504,15 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                 junit_path = Path(command[command.index("--log-junit") + 1])
                 event_path = Path(command[command.index("--log-events-text") + 1])
                 root = ET.Element("testsuite", tests="1", errors="1", failures="0", skipped="0")
-                case = ET.SubElement(root, "testcase", classname="SyntheticDiagnosticPositiveControlTest",
+                case = ET.SubElement(root, "testcase", classname="Tests.Feature.SyntheticDiagnosticPositiveControlTest",
                                      name="testKnownFailure")
                 ET.SubElement(case, "error", type="PDOException", message="SQLSTATE[40001] synthetic")
                 junit_path.write_bytes(ET.tostring(root))
                 event_path.write_text(
                     "PHPUnit Started\nTest Runner Configured\nBootstrap Finished\n"
                     "Test Runner Execution Started (1 test)\n"
-                    "Test Suite Started (SyntheticDiagnosticPositiveControlTest, 1 test)\n"
-                    "Test Errored (SyntheticDiagnosticPositiveControlTest::testKnownFailure)\n",
+                    f"Test Suite Started ({diagnostic.CONTROL_CLASS}, 1 test)\n"
+                    f"Test Errored ({diagnostic.CONTROL_CLASS}::testKnownFailure)\n",
                     encoding="utf-8",
                 )
                 return 2, "", False, False
@@ -603,7 +604,7 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                 junit_path = Path(command[command.index("--log-junit") + 1])
                 event_path = Path(command[command.index("--log-events-text") + 1])
                 root = ET.Element("testsuite", tests="1", errors="0", failures="1", skipped="0")
-                case = ET.SubElement(root, "testcase", classname="SyntheticDiagnosticPositiveControlTest",
+                case = ET.SubElement(root, "testcase", classname="Tests.Feature.SyntheticDiagnosticPositiveControlTest",
                                      name="testKnownFailure")
                 ET.SubElement(case, "failure", type="PDOException", message="SQLSTATE[40001] synthetic")
                 junit_path.write_bytes(ET.tostring(root))
@@ -611,8 +612,8 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                     "PHPUnit Started (PHPUnit 12.5.34 using PHP 8.5.10 (cli) on Linux)\n"
                     "Test Runner Configured\nBootstrap Finished\n"
                     "Test Runner Execution Started (1 test)\n"
-                    "Test Suite Started (SyntheticDiagnosticPositiveControlTest, 1 test)\n"
-                    "Test Failed (SyntheticDiagnosticPositiveControlTest::testKnownFailure)\n",
+                    f"Test Suite Started ({diagnostic.CONTROL_CLASS}, 1 test)\n"
+                    f"Test Failed ({diagnostic.CONTROL_CLASS}::testKnownFailure)\n",
                     encoding="utf-8",
                 )
                 return 1, "", False, False
@@ -670,6 +671,154 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                                         "--filter=ScreenerVersionAllocationConcurrencyTest"])
         self.assertNotIn("--list-tests", command)
         self.assertEqual(execute.call_count, 1)
+
+
+class PhpunitJunitEncodingRegressionTests(unittest.TestCase):
+    # PHPUnit 12.5.28 JunitXmlLogger::createTestCase writes BOTH fields, with
+    # different encodings. Keep this fixture literal, independent of the parser.
+    TARGET_XML = r'''<testsuites><testsuite tests="1" errors="1" failures="0" skipped="0">
+      <testcase name="test_screener_service_update_serializes_after_an_earlier_repeatable_read_snapshot"
+        class="Tests\Feature\ScreenerVersionAllocationConcurrencyTest"
+        classname="Tests.Feature.ScreenerVersionAllocationConcurrencyTest">
+        <error type="Illuminate\Validation\ValidationException">Unknown indicator on right: private-synthetic-value</error>
+      </testcase>
+    </testsuite></testsuites>'''
+
+    def test_real_phpunit_namespace_encoding_retains_validation_failure_without_sqlstate(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "junit.xml"
+            path.write_text(self.TARGET_XML)
+            self.assertEqual(diagnostic.parse_junit(path), ("assertion_failure", "target"))
+            self.assertEqual(diagnostic.target_junit_failure_evidence(path, ROOT),
+                             ("ValidationException", None, None, "validation_exception"))
+            self.assertIn("Unknown indicator on right", diagnostic.junit_failure_details(path))
+
+    def test_validation_database_and_worker_assertion_are_distinct(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "junit.xml"
+            for exception, message, expected in (
+                (r"Illuminate\Validation\ValidationException", "Unknown indicator on right: ",
+                 ("ValidationException", None, None, "validation_exception")),
+                (r"Illuminate\Database\QueryException", "SQLSTATE[40001] Deadlock found",
+                 ("QueryException", "40001", None, "deadlock")),
+                (r"Illuminate\Database\QueryException", "SQLSTATE[HY000] Lock wait timeout exceeded",
+                 ("QueryException", "HY000", None, "lock_wait_timeout")),
+                (r"PHPUnit\Framework\AssertionFailedError",
+                 r"Illuminate\Validation\ValidationException: Unknown indicator on right: ",
+                 ("AssertionFailedError", None, None, "assertion_failure")),
+                (r"Symfony\Component\Process\Exception\ProcessTimedOutException", "synthetic worker timeout",
+                 ("ProcessTimedOutException", None, None, "child_process_exception")),
+                ("PrivateUnknownException", "PDOException control-like prose",
+                 (None, None, None, "unknown")),
+            ):
+                with self.subTest(exception=exception, message=message):
+                    root = ET.fromstring(self.TARGET_XML)
+                    node = root.find(".//error")
+                    node.set("type", exception)
+                    node.text = message
+                    if expected[0] == "AssertionFailedError":
+                        node.tag = "failure"
+                        root.find("testsuite").set("errors", "0")
+                        root.find("testsuite").set("failures", "1")
+                    path.write_bytes(ET.tostring(root))
+                    self.assertEqual(diagnostic.target_junit_failure_evidence(path, ROOT), expected)
+
+    def test_identity_conflicts_suffixes_and_mixed_separator_names_fail_closed(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "junit.xml"
+            for raw_class, encoded in (
+                ("Tests\\Feature\\OtherTest", "Tests.Feature.ScreenerVersionAllocationConcurrencyTest"),
+                (diagnostic.TARGET_CLASS, "Tests.Feature.OtherTest"),
+                (None, "ScreenerVersionAllocationConcurrencyTest"),
+                (None, "Tests.Feature\\ScreenerVersionAllocationConcurrencyTest"),
+                (None, diagnostic.TARGET_CLASS),
+                (None, "Other.Tests.Feature.ScreenerVersionAllocationConcurrencyTest"),
+            ):
+                with self.subTest(raw_class=raw_class, encoded=encoded):
+                    root = ET.fromstring(self.TARGET_XML)
+                    case = root.find(".//testcase")
+                    case.attrib.pop("class")
+                    if raw_class is not None:
+                        case.set("class", raw_class)
+                    case.set("classname", encoded)
+                    path.write_bytes(ET.tostring(root))
+                    self.assertNotEqual(diagnostic.parse_junit(path)[1], "target")
+                    self.assertEqual(diagnostic.target_junit_failure_evidence(path, ROOT),
+                                     (None, None, None, ""))
+                    self.assertEqual(diagnostic.junit_failure_details(path), "")
+
+    def test_namespaced_control_uses_target_extractor_and_rejects_prose_spoofing(self):
+        with tempfile.TemporaryDirectory() as folder:
+            temp = Path(folder)
+
+            def capture(command, _cwd, _env, _timeout):
+                source = Path(command[-2]).read_text()
+                self.assertIn("namespace Tests\\Feature;", source)
+                self.assertEqual(command[-1], "--filter=SyntheticDiagnosticPositiveControlTest")
+                xml = self.TARGET_XML.replace("ScreenerVersionAllocationConcurrencyTest",
+                                              "SyntheticDiagnosticPositiveControlTest")
+                xml = xml.replace("test_screener_service_update_serializes_after_an_earlier_repeatable_read_snapshot",
+                                  "testKnownFailure")
+                xml = xml.replace(r"Illuminate\Validation\ValidationException", "PDOException")
+                xml = xml.replace("Unknown indicator on right: private-synthetic-value",
+                                  "PDOException: SQLSTATE[40001] synthetic")
+                Path(command[command.index("--log-junit") + 1]).write_text(xml)
+                Path(command[command.index("--log-events-text") + 1]).write_text(
+                    "Test Runner Execution Started (1 test)\n"
+                    f"Test Suite Started ({diagnostic.CONTROL_CLASS}, 1 test)\n"
+                    f"Test Errored ({diagnostic.CONTROL_CLASS}::testKnownFailure)\n"
+                )
+                return 2, "", False, False
+
+            with patch.object(diagnostic, "_bounded_capture", side_effect=capture):
+                self.assertTrue(diagnostic._positive_control(ROOT / "app", {}, temp)[0])
+                with patch.object(diagnostic, "_junit_failure_evidence", return_value=(None, None, None, "")):
+                    self.assertFalse(diagnostic._positive_control(ROOT / "app", {}, temp)[0])
+
+            path = temp / "control-junit.xml"
+            root = ET.parse(path).getroot()
+            root.find(".//error").set("type", "PrivateUnknownException")
+            path.write_bytes(ET.tostring(root))
+            # A valid-looking PDOException in prose cannot override the type field.
+            self.assertEqual(diagnostic._junit_control(path, diagnostic.CONTROL_CLASS),
+                             ("identity_unknown", "target", None))
+
+    def test_full_target_pipeline_preserves_real_encoding_and_sanitizes_artifact(self):
+        def native_process(command, _cwd, _env, _timeout):
+            Path(command[command.index("--log-junit") + 1]).write_text(self.TARGET_XML)
+            Path(command[command.index("--log-events-text") + 1]).write_text(
+                "Test Runner Execution Started (1 test)\n"
+                f"Test Suite Started ({diagnostic.TARGET_CLASS}, 1 test)\n"
+                f"Test Errored ({diagnostic.TARGET_CLASS}::testTarget)\n"
+            )
+            return 2, "PDOException: SQLSTATE[40001] unrelated-secret", False, False
+
+        with patch.object(diagnostic, "validate_hosted_identity"), patch.object(
+            diagnostic, "validate_source", return_value="snapshot"
+        ), patch.object(diagnostic, "validate_database_environment"), patch.object(
+            diagnostic, "_prepare", return_value=None
+        ), patch.object(diagnostic, "_positive_control", return_value=(True, diagnostic.DiagnosticResult(
+            "passed", None, "test_process", False, None, "target", control_status="passed"
+        ))), patch.object(diagnostic, "_phpunit_discovery", return_value=None), patch.object(
+            diagnostic, "_bounded_capture", side_effect=native_process
+        ):
+            result = diagnostic.run(ROOT, hosted_env())
+        self.assertEqual(result.junit_identity, "target")
+        self.assertEqual(result.exception_class, "ValidationException")
+        self.assertEqual(result.category, "validation_exception")
+        self.assertEqual(result.failure_phase, "errored")
+        self.assertIsNone(result.sqlstate)
+        self.assertFalse(result.timeout)
+        self.assertFalse(result.child_process)
+        with tempfile.TemporaryDirectory() as folder:
+            artifact = Path(folder) / "evidence.json"
+            diagnostic.write_artifact(artifact, result)
+            receipt = json.loads(artifact.read_text())
+            self.assertEqual(receipt["exception"], "ValidationException")
+            self.assertEqual(receipt["category"], "validation_exception")
+            self.assertEqual(receipt["sqlstate"], "unknown")
+            self.assertNotIn("private-synthetic-value", artifact.read_text())
+            self.assertNotIn("unrelated-secret", artifact.read_text())
 
 
 if __name__ == "__main__":

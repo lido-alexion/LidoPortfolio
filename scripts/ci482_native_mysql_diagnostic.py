@@ -27,6 +27,7 @@ EXPECTED_REPOSITORY = "lido-alexion/LidoPortfolio"
 WORKFLOW_PATH = ".github/workflows/ci482-native-mysql-diagnostic.yml"
 TARGET_FILE = "tests/Feature/ScreenerVersionAllocationConcurrencyTest.php"
 TARGET_CLASS = r"Tests\Feature\ScreenerVersionAllocationConcurrencyTest"
+CONTROL_CLASS = r"Tests\Feature\SyntheticDiagnosticPositiveControlTest"
 MAX_RUNTIME_SECONDS = 120
 MAX_JUNIT_BYTES = 2 * 1024 * 1024
 MAX_EVENT_BYTES = 512 * 1024
@@ -258,6 +259,19 @@ def _junit_counts_match(suites: list[ET.Element], attribute: str, case_tag: str 
         return False
 
 
+def _junit_case_identity(case: ET.Element, classname: str) -> str:
+    """PHPUnit 12.5 writes dotted ``classname`` and PHP-qualified ``class``.
+
+    Compare the exact expected encoding, not a suffix or arbitrary separator
+    normalization. Conflicting identity fields must never authorize extraction.
+    """
+    if case.get("classname") == classname.replace("\\", "."):
+        return "target" if case.get("class") in {None, classname} else "ambiguous"
+    if case.get("class") == classname or case.get("classname") == classname:
+        return "ambiguous"
+    return "missing"
+
+
 def parse_junit(path: Path) -> tuple[str, str]:
     """Establish actual case outcomes from PHPUnit's XML, never a stdout phrase."""
     try:
@@ -274,10 +288,12 @@ def parse_junit(path: Path) -> tuple[str, str]:
         return "unknown", "missing"
     if not _junit_counts_match(suites, "tests"):
         return "unknown", "ambiguous"
-    classes = [case.get("classname") for case in cases]
-    if not any(classname == TARGET_CLASS for classname in classes):
+    identities = [_junit_case_identity(case, TARGET_CLASS) for case in cases]
+    if "ambiguous" in identities:
+        return "unknown", "ambiguous"
+    if "target" not in identities:
         return "unknown", "missing"
-    if any(classname != TARGET_CLASS for classname in classes):
+    if any(identity != "target" for identity in identities):
         return "unknown", "ambiguous"
     if any(case.find("skipped") is not None for case in cases):
         return "test_skipped", "target"
@@ -299,7 +315,7 @@ def _junit_control(path: Path, expected_class: str) -> tuple[str, str, str | Non
     if not _junit_counts_match(suites, "tests"):
         return "unknown", "ambiguous", None
     if (len(cases) != 1
-            or cases[0].get("classname") != expected_class
+            or _junit_case_identity(cases[0], expected_class) != "target"
             or cases[0].get("name") != "testKnownFailure"):
         return "unknown", "ambiguous", None
     error = cases[0].find("error")
@@ -309,9 +325,9 @@ def _junit_control(path: Path, expected_class: str) -> tuple[str, str, str | Non
     if not all(_junit_counts_match(suites, attribute, tag) for attribute, tag in
                (("errors", "error"), ("failures", "failure"), ("skipped", "skipped"))):
         return "unknown", "ambiguous", None
-    private_text = "\n".join((error.get("type", ""), error.get("message", ""), error.text or ""))[:MAX_CAPTURE_BYTES]
-    exception = safe_exception_class(private_text)
-    category, state = classify_failure(private_text)
+    # Exercise the same structured extraction as the native target. A separate
+    # prose parser would let a passing control conceal a broken target parser.
+    exception, state, _location, _category = _junit_failure_evidence(path, path.parent, expected_class)
     if exception != "PDOException" or state != "40001":
         return "identity_unknown", "target", None
     return "captured", "target", "PDOException"
@@ -349,19 +365,19 @@ def _read_bounded(path: Path, limit: int) -> tuple[str, bool]:
 
 def _positive_control(app_dir: Path, env: dict[str, str], temp: Path) -> tuple[bool, DiagnosticResult]:
     """Prove PHPUnit's real execution events and JUnit capture a known SQL exception."""
-    control_class = "SyntheticDiagnosticPositiveControlTest"
+    control_class = CONTROL_CLASS
     test_file = temp / "SyntheticDiagnosticPositiveControlTest.php"
     junit = temp / "control-junit.xml"
     events = temp / "control-events.txt"
     test_file.write_text(
-        "<?php\nuse PHPUnit\\Framework\\TestCase;\n"
-        f"final class {control_class} extends TestCase {{ public function testKnownFailure(): void "
+        "<?php\nnamespace Tests\\Feature;\nuse PHPUnit\\Framework\\TestCase;\n"
+        "final class SyntheticDiagnosticPositiveControlTest extends TestCase { public function testKnownFailure(): void "
         "{ throw new \\PDOException('SQLSTATE[40001] diagnostic positive control'); } }\n",
         encoding="utf-8",
     )
     command = [*PHPUNIT_COMMAND, "--no-coverage", "--configuration", "phpunit.xml",
                "--log-junit", str(junit), "--log-events-text", str(events), str(test_file),
-               f"--filter={control_class}"]
+               "--filter=SyntheticDiagnosticPositiveControlTest"]
     code, captured, timed_out, truncated = _bounded_capture(command, app_dir, env, 30)
     event_text, event_truncated = _read_bounded(events, MAX_EVENT_BYTES)
     stage = _runner_stage(event_text)
@@ -373,10 +389,10 @@ def _positive_control(app_dir: Path, env: dict[str, str], temp: Path) -> tuple[b
     outcome, identity, exception = _junit_control(junit, control_class)
     execution_started = re.search(r"(?m)^Test Runner Execution Started \(1 test\)$", event_text) is not None
     suite_started = re.search(
-        r"(?m)^Test Suite Started \(SyntheticDiagnosticPositiveControlTest, 1 test\)$", event_text
+        rf"(?m)^Test Suite Started \({re.escape(control_class)}, 1 test\)$", event_text
     ) is not None
     errored_event = re.search(
-        r"(?m)^Test Errored \(SyntheticDiagnosticPositiveControlTest::testKnownFailure\)$",
+        rf"(?m)^Test Errored \({re.escape(control_class)}::testKnownFailure\)$",
         event_text,
     ) is not None
     valid = (code == 2 and not truncated and not event_truncated and outcome == "captured"
@@ -413,7 +429,7 @@ def junit_failure_details_for_class(path: Path, classname: str) -> str:
         return ""
     suites = _junit_suites(root)
     cases = [case for suite in suites for case in suite.findall("testcase")]
-    if len(cases) != 1 or cases[0].get("classname") != classname:
+    if len(cases) != 1 or _junit_case_identity(cases[0], classname) != "target":
         return ""
     nodes = [cases[0].find("failure"), cases[0].find("error")]
     return "\n".join("\n".join((node.get("type", ""), node.get("message", ""), node.text or ""))
@@ -430,7 +446,7 @@ def junit_failure_details(path: Path) -> str:
         return ""
     suites = _junit_suites(root)
     cases = [case for suite in suites for case in suite.findall("testcase")]
-    if not cases or any(case.get("classname") != TARGET_CLASS for case in cases):
+    if not cases or any(_junit_case_identity(case, TARGET_CLASS) != "target" for case in cases):
         return ""
     pieces: list[str] = []
     for case in cases:
@@ -443,6 +459,11 @@ def junit_failure_details(path: Path) -> str:
 
 def target_junit_failure_evidence(path: Path, repository_root: Path) -> tuple[str | None, str | None, str | None, str]:
     """Read class, SQLSTATE and first frame only from pinned-target JUnit nodes."""
+    return _junit_failure_evidence(path, repository_root, TARGET_CLASS)
+
+
+def _junit_failure_evidence(path: Path, repository_root: Path, classname: str) -> tuple[str | None, str | None, str | None, str]:
+    """Shared target/control extraction; all cases must have consistent identity."""
     try:
         if not path.is_file() or path.stat().st_size > MAX_JUNIT_BYTES:
             return None, None, None, ""
@@ -451,7 +472,7 @@ def target_junit_failure_evidence(path: Path, repository_root: Path) -> tuple[st
         return None, None, None, ""
     suites = _junit_suites(root)
     cases = [case for suite in suites for case in suite.findall("testcase")]
-    if (not cases or any(case.get("classname") != TARGET_CLASS for case in cases)
+    if (not cases or any(_junit_case_identity(case, classname) != "target" for case in cases)
             or not _junit_counts_match(suites, "tests")
             or not all(_junit_counts_match(suites, attribute, tag) for attribute, tag in
                        (("errors", "error"), ("failures", "failure"), ("skipped", "skipped")))):
@@ -619,7 +640,7 @@ def write_artifact(path: Path, result: DiagnosticResult) -> None:
         "schema": "stox-ci482-diagnostic-v2",
         "stage": result.stage if result.stage in {"preflight", "dependency_setup", "schema_setup", "test_process"} else "unknown",
         "runner_stage": result.runner_stage if result.runner_stage in {"unknown", "runner", "bootstrap", "discovery", "test_execution"} else "unknown",
-        "category": result.category if result.category in {"passed", "unknown", "assertion_failure", "database_exception", "deadlock", "lock_wait_timeout", "process_timeout", "test_skipped", "child_process_exception", "unclassified_exception", "preflight_failed", "process_start_failed", "phpunit_cli_error", "phpunit_configuration_error", "phpunit_bootstrap_error", "test_discovery_error"} else "unknown",
+        "category": result.category if result.category in {"passed", "unknown", "assertion_failure", "database_exception", "validation_exception", "deadlock", "lock_wait_timeout", "process_timeout", "test_skipped", "child_process_exception", "unclassified_exception", "preflight_failed", "process_start_failed", "phpunit_cli_error", "phpunit_configuration_error", "phpunit_bootstrap_error", "test_discovery_error"} else "unknown",
         "exception": result.exception_class if result.exception_class in set(EXCEPTION_CLASSES.values()) else "unknown",
         "sqlstate": result.sqlstate if result.sqlstate and re.fullmatch(r"[0-9A-Z]{5}", result.sqlstate.upper()) else "unknown",
         "timeout": result.timeout,

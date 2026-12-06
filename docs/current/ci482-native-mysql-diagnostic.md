@@ -9,6 +9,12 @@ not change canonical CI, release policy, or the production deploy workflow. A
 fresh reproduction is not a reconstruction of the discarded exception from any
 earlier run.
 
+The local #441 investigation and proposed owner handoff are recorded in
+[the 2026-12-06 root-cause report](ci441-pr496-native-mysql-root-cause-20261206.md).
+That report separates the deterministic malformed fixture from the JUnit
+identity defect that concealed its exception. Neither is native concurrency
+acceptance.
+
 ## Why this route can run before merge
 
 The route uses `pull_request`, not `workflow_dispatch`. GitHub runs the
@@ -54,8 +60,9 @@ separate bounded process capture. Raw output and event details remain private;
 only the fixed-vocabulary receipt and sanitized artifact are publishable.
 
 Before target discovery or the native test, the helper runs a generated,
-temporary positive-control test through the same pinned PHPUnit binary and
-configuration. The control throws a known `PDOException` with SQLSTATE 40001.
+temporary namespaced positive-control test through the same pinned PHPUnit
+binary and configuration. The control throws a known `PDOException` with
+SQLSTATE 40001 and uses the same structured failure extractor as the target.
 The helper requires PHPUnit 12.5's event stream to reach `Test Runner
 Execution Started` and record `Test Errored` for that control, and requires a
 single matching JUnit error with the expected exception class and SQLSTATE.
@@ -96,21 +103,29 @@ exception class, respectively. They remain `unknown` when evidence is absent or
 ambiguous.
 
 The `test` field identifies the requested fixed class. `identity` separately
-reports whether JUnit confirmed the target class, found no target cases, found
-ambiguous/malformed evidence, or could not establish identity. A missing JUnit
+reports whether JUnit or the existing exact target-event fallback confirmed the
+target class, found no target cases, found ambiguous/malformed evidence, or
+could not establish identity. An event-confirmed identity alone does not prove
+that a JUnit failure node was accepted. A missing JUnit
 file no longer erases a recognizable startup exception category. For a
 confirmed target failure, class labels come only from the structured JUnit
 `type` field on error/failure nodes belonging to the pinned target class. Bare
 PHP `Error` and `Exception`, the allowlisted PHPUnit/Laravel classes, and
 Symfony Process exception classes map to fixed labels; arbitrary class names
-stay unknown. Target SQLSTATE and the first existing allowlisted repository
+stay unknown. Laravel `ValidationException` has a distinct `validation_exception`
+category and does not require a SQLSTATE. Target SQLSTATE and the first existing allowlisted repository
 frame come from those same target JUnit nodes. Multiple target frames no longer
 erase the first safe frame. Stdout and unrelated event text cannot supply a
 target exception class or SQLSTATE. SQLSTATE is emitted only when exactly one
 valid value exists across target failure nodes, and the child exit code is
 retained. Incomplete, mixed-class, or malformed evidence falls back to unknown.
 `target_discovery=confirmed` means PHPUnit selected the class during preflight;
-only `identity=target` means JUnit proves that a target case actually ran.
+`identity=target` can also come from an exact target event. Exception extraction
+always requires matching JUnit case identity and consistent suite counts.
+PHPUnit 12.5.28 writes dotted `testcase@classname` and backslash-qualified
+`testcase@class`. The parser compares the exact dotted encoding and rejects a
+conflicting `class` field when present; suffix matches and mixed separators
+never establish identity. The control is namespaced to exercise this boundary.
 The capture truncation flag distinguishes incomplete output from a missing or
 ambiguous JUnit receipt. JUnit error fields, event records, and process output
 stay private and bounded. A stack location is emitted only when a target
@@ -143,8 +158,9 @@ PHPUnit runner/bootstrap/discovery/execution stage parsing,
 CLI/configuration/bootstrap/discovery failures without JUnit,
 exit-2/no-JUnit, malformed or missing outputs, timeout, secrets, and artifact
 retention attempts. Adversarial target receipts cover bare PHP classes,
-allowlisted child-process exceptions, multiple stack frames, and control-like
-stdout contamination. The database-version
+allowlisted child-process exceptions, multiple stack frames, control-like
+stdout contamination, real PHPUnit namespace encoding, conflicting class
+attributes, and validation versus worker-assertion/database failures. The database-version
 probe is tested with synthetic process results; these tests do not connect to
 MySQL. Hosted execution is intentionally left to the parent review after this
 diagnostic-only diff is accepted for review.
