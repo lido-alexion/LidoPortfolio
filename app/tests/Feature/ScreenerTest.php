@@ -27,6 +27,58 @@ class ScreenerTest extends TestCase
 {
     use RefreshDatabase;
 
+    public function test_screener_create_and_update_accept_typed_constant_right_operands(): void
+    {
+        $user = User::factory()->create();
+        $profile = $this->defaultPortfolioFor($user);
+        $definition = static fn (int $minimum): array => ['root' => [
+            'type' => 'condition',
+            'left' => ['indicator' => 'rsi', 'params' => ['period' => 14]],
+            'operator' => 'gt',
+            'right' => ['type' => 'constant', 'value' => $minimum],
+        ]];
+
+        try {
+            app(ScreenerService::class)->create($profile, [
+                'name' => 'Malformed constant operand',
+                'scope' => 'holdings',
+                'telegram_enabled' => false,
+                'definition_json' => ['root' => [
+                    'type' => 'condition',
+                    'left' => ['indicator' => 'rsi', 'params' => ['period' => 14]],
+                    'operator' => 'gt',
+                    'right' => ['value' => 40],
+                ]],
+            ]);
+            self::fail('An untyped right operand must be rejected before Screener version allocation.');
+        } catch (ValidationException $exception) {
+            self::assertStringContainsString('Unknown indicator on right', $exception->errors()['definition_json'][0]);
+        }
+        self::assertSame(0, Screener::query()->where('name', 'Malformed constant operand')->count());
+
+        $created = app(ScreenerService::class)->create($profile, [
+            'name' => 'Typed constant operand',
+            'scope' => 'holdings',
+            'telegram_enabled' => false,
+            'definition_json' => $definition(40),
+        ]);
+        $screener = Screener::query()->findOrFail($created['id']);
+        self::assertSame(1, (int) $screener->artifact_version);
+        self::assertSame(['type' => 'constant', 'value' => 40], $screener->definition_json['root']['right']);
+
+        app(ScreenerService::class)->update($screener, [
+            'name' => $screener->name,
+            'scope' => 'holdings',
+            'telegram_enabled' => false,
+            'definition_json' => $definition(50),
+        ]);
+        $screener->refresh();
+        self::assertSame(2, (int) $screener->artifact_version);
+        self::assertSame(['type' => 'constant', 'value' => 50], $screener->definition_json['root']['right']);
+        self::assertSame([1, 2], ScreenerVersion::query()->where('screener_id', $screener->id)
+            ->orderBy('version')->pluck('version')->map(fn ($version) => (int) $version)->all());
+    }
+
     public function test_meta_crud_and_run_on_holdings(): void
     {
         $user = User::query()->create([

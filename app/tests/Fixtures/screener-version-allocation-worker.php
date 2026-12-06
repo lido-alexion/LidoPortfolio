@@ -58,7 +58,7 @@ try {
             'type' => 'condition',
             'left' => ['indicator' => 'rsi', 'params' => ['period' => 14]],
             'operator' => 'gt',
-            'right' => ['value' => 60],
+            'right' => ['type' => 'constant', 'value' => 60],
         ]],
     ]);
     $connection->commit();

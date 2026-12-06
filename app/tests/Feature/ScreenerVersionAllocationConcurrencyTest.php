@@ -318,6 +318,6 @@ class ScreenerVersionAllocationConcurrencyTest extends TestCase
     private function definition(int $minimum): array
     {
         return ['root' => ['type' => 'condition', 'left' => ['indicator' => 'rsi', 'params' => ['period' => 14]],
-            'operator' => 'gt', 'right' => ['value' => $minimum]]];
+            'operator' => 'gt', 'right' => ['type' => 'constant', 'value' => $minimum]]];
     }
 }
