@@ -17,6 +17,18 @@ node --test tests/js/documentation-sync.test.mjs
 
 The environment file must contain only a generated fake application key, SQLite `:memory:`, array cache, sync queue, and disabled telemetry exporters. Do not point these commands at a live environment or a persistent account database. `V5PaperPortfolioIntegratedAcceptanceTest` uses synthetic price bars and a synthetic completed Screener hit; its notification service is mocked. These fixtures establish application wiring and provenance only.
 
+## Native Screener allocation acceptance
+
+Run the native lock regression on the isolated MySQL 8.4 service from `.github/workflows/ci.yml`, or an independently approved disposable test runner with the same schema already migrated. From `app/`, use the runner's dedicated local TCP test connection:
+
+```bash
+APP_ENV=testing DB_CONNECTION=mysql DB_HOST=127.0.0.1 DB_PORT=3306 DB_DATABASE=lidoportfolio_ci DB_USERNAME=root DB_PASSWORD=root DB_URL= DB_SOCKET= php artisan test --filter=ScreenerVersionAllocationConcurrencyTest
+```
+
+Supply credentials only from that approved test runner's environment. The feature test fails closed unless Laravel reports actual `APP_ENV=testing`, MySQL 8.4 over `127.0.0.1` TCP with no Unix socket, a database name ending in `_test`, `_testing`, or `_ci`, matching `SELECT DATABASE()` identity, `REPEATABLE-READ`, and an InnoDB Screener table. The worker independently checks the inherited environment and database identity. It creates uniquely identified synthetic rows and removes only rows belonging to its own user, profile, Screener, and synthetic artifact. It does not create/drop databases, migrate schema, make external requests, or clear shared tables. Worker barriers and an exact Performance Schema wait observation (requester connection, blocker connection, Screener table, primary index, and row key) each have 15-second bounds; the worker process has a 35-second timeout and is stopped if it exceeds that bound.
+
+The acceptance asserts that the worker's earlier consistent snapshot contains only version 1, the competing Laravel service paths serialize on the same InnoDB parent-row lock, versions 2 and 3 are each allocated once without collision, and the final mutable projection and immutable version rows have the expected normalized definitions, scope, and recomputed hashes. It then captures a synthetic published artifact version as an exact pinned dependency in version 4 and verifies the immutable scope/hash evidence without changing the current projection. SQLite runs skip this test by design; that result is not native concurrency evidence. Existing `V5PaperPortfolioIntegratedAcceptanceTest` separately exercises Paper clone dependency pinning and rollback behavior with synthetic SQLite fixtures.
+
 ## Acceptance checklist
 
 ### Exact candidate and release ownership
@@ -49,4 +61,4 @@ The environment file must contain only a generated fake application key, SQLite 
 
 ## Evidence boundaries
 
-The focused tests prove request validation, persisted initial state, immediate processor no-op, the existing exact pin/rollback contract, and client payload wiring under synthetic SQLite fixtures. They do not establish MySQL parity, production worker isolation, production artifact semantics, provider behavior, or deployment configuration. Those remain release gates.
+The focused tests prove request validation, persisted initial state, immediate processor no-op, the existing exact pin/rollback contract, and client payload wiring under synthetic SQLite fixtures. The native allocation test proves only its isolated InnoDB serialization contract when it passes on the approved MySQL 8.4 runner; a local SQLite skip does not establish that result. Neither suite establishes production worker isolation, production artifact semantics, provider behavior, or deployment configuration. Those remain release gates.
