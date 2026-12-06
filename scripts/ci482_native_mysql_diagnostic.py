@@ -16,8 +16,9 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 
 from ci_test_diagnostics import (
-    EXCEPTION_CLASSES, MAX_CAPTURE_BYTES, classify_failure, classify_phpunit_startup, evidence_line,
-    safe_exception_class, safe_location,
+    CHILD_PROCESS_CLASSES, EXCEPTION_CLASSES, MAX_CAPTURE_BYTES, category_for_exception,
+    classify_failure, classify_phpunit_startup, evidence_line, exact_exception_class,
+    safe_exception_class, safe_first_location, safe_location,
 )
 
 
@@ -53,6 +54,8 @@ class DiagnosticResult:
     target_discovery: str | None = None
     runner_stage: str | None = None
     control_status: str = "not_run"
+    failure_phase: str | None = None
+    child_process: bool | None = None
 
 
 def child_environment(env: dict[str, str]) -> dict[str, str]:
@@ -438,6 +441,48 @@ def junit_failure_details(path: Path) -> str:
     return "\n".join(pieces)[:MAX_CAPTURE_BYTES]
 
 
+def target_junit_failure_evidence(path: Path, repository_root: Path) -> tuple[str | None, str | None, str | None, str]:
+    """Read class, SQLSTATE and first frame only from pinned-target JUnit nodes."""
+    try:
+        if not path.is_file() or path.stat().st_size > MAX_JUNIT_BYTES:
+            return None, None, None, ""
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError):
+        return None, None, None, ""
+    suites = _junit_suites(root)
+    cases = [case for suite in suites for case in suite.findall("testcase")]
+    if (not cases or any(case.get("classname") != TARGET_CLASS for case in cases)
+            or not _junit_counts_match(suites, "tests")
+            or not all(_junit_counts_match(suites, attribute, tag) for attribute, tag in
+                       (("errors", "error"), ("failures", "failure"), ("skipped", "skipped")))):
+        return None, None, None, ""
+    nodes = [node for case in cases for tag in ("error", "failure")
+             if (node := case.find(tag)) is not None]
+    if not nodes:
+        return None, None, None, ""
+    classes = [exact_exception_class(node.get("type", "")) for node in nodes]
+    exception_class = classes[0] if classes and classes[0] is not None and all(
+        candidate == classes[0] for candidate in classes
+    ) else None
+    private_fields = ["\n".join((node.get("message", ""), node.text or ""))[:MAX_CAPTURE_BYTES]
+                      for node in nodes]
+    private_text = "\n".join(private_fields)[:MAX_CAPTURE_BYTES]
+    _text_category, sqlstate = classify_failure(private_text)
+    category = category_for_exception(exception_class, private_text)
+    location = safe_first_location(private_text, repository_root)
+    return exception_class, sqlstate, location, category
+
+
+def target_failure_phase(events: str) -> str:
+    """Return one terminal event marker for the exact target suite, if unambiguous."""
+    terminal = re.findall(
+        rf"(?m)^Test (Errored|Failed|Skipped|Passed) \({re.escape(TARGET_CLASS)}::[A-Za-z_][A-Za-z0-9_]*\)$",
+        events,
+    )
+    phases = {value.casefold() for value in terminal}
+    return next(iter(phases)) if len(phases) == 1 else "unknown"
+
+
 def _target_was_discovered(output: str) -> bool:
     """Accept only PHPUnit's test-list entries for the pinned class."""
     class_token = re.escape(TARGET_CLASS)
@@ -513,9 +558,7 @@ def run(source_root: Path, env: dict[str, str] | None = None) -> DiagnosticResul
                                     exit_code=code, capture_truncated=truncated,
                                     phpunit_event="test_execution", target_discovery="confirmed",
                                     runner_stage=runner_stage, control_status="passed")
-        xml_details = junit_failure_details(junit)
         event_identity = _event_confirms_target(event_text, TARGET_CLASS)
-        diagnostic_text = captured + "\n" + xml_details + "\n" + event_text
         if code is None:
             return DiagnosticResult("process_start_failed", None, "test_process", False, None,
                                     "missing", exit_code=code, phpunit_event="test_execution",
@@ -525,11 +568,18 @@ def run(source_root: Path, env: dict[str, str] | None = None) -> DiagnosticResul
             outcome, identity = parse_junit(junit)
             if identity == "missing" and event_identity:
                 identity = "target"
-            _category, state = classify_failure(diagnostic_text)
-            return DiagnosticResult("unknown", state, "test_process", False, None,
+            exception_class = state = location = None
+            child_process = None
+            if identity == "target":
+                exception_class, state, location, _category = target_junit_failure_evidence(junit, source_root)
+                child_process = (exception_class in CHILD_PROCESS_CLASSES
+                                if exception_class is not None else None)
+            return DiagnosticResult("unknown", state, "test_process", False, location,
                                     identity if event_identity or identity != "target" else "unknown",
-                                    safe_exception_class(diagnostic_text), code, True,
-                                    "test_execution", "confirmed", runner_stage, "passed")
+                                    exception_class, code, True,
+                                    "test_execution", "confirmed", runner_stage, "passed",
+                                    target_failure_phase(event_text) if identity == "target" else "unknown",
+                                    child_process)
         outcome, identity = parse_junit(junit)
         if identity == "missing" and event_identity:
             identity = "target"
@@ -539,19 +589,28 @@ def run(source_root: Path, env: dict[str, str] | None = None) -> DiagnosticResul
             return DiagnosticResult("passed", None, "test_process", False, None, identity,
                                     exit_code=code, capture_truncated=False,
                                     phpunit_event="test_execution", target_discovery="confirmed",
-                                    runner_stage=runner_stage, control_status="passed")
-        category, state = classify_failure(diagnostic_text)
-        startup_category = classify_phpunit_startup(diagnostic_text) if identity == "missing" else None
+                                    runner_stage=runner_stage, control_status="passed",
+                                    failure_phase="passed", child_process=False)
+        if identity == "target":
+            exception_class, state, location, category = target_junit_failure_evidence(junit, source_root)
+            if outcome == "test_skipped":
+                category = "test_skipped"
+            elif outcome == "assertion_failure" and category == "unknown":
+                category = "assertion_failure"
+            failure_phase = target_failure_phase(event_text)
+            child_process = (exception_class in CHILD_PROCESS_CLASSES
+                            if exception_class is not None else None)
+            return DiagnosticResult(category, state, "test_process", False, location, identity,
+                                    exception_class, code, False, "test_execution", "confirmed",
+                                    runner_stage, "passed", failure_phase, child_process)
+        category, state = classify_failure(captured) if identity == "missing" else ("unknown", None)
+        startup_category = classify_phpunit_startup(captured) if identity == "missing" else None
         if startup_category is not None:
             category = startup_category
-        if outcome == "test_skipped":
-            category = outcome
-        elif outcome == "assertion_failure" and category == "unclassified_exception":
-            category = "assertion_failure"
-        location = safe_location(captured + "\n" + xml_details, source_root)
-        return DiagnosticResult(category, state, "test_process", False, location, identity,
-                                safe_exception_class(diagnostic_text), code, False,
-                                "test_execution", "confirmed", runner_stage, "passed")
+        return DiagnosticResult(category, state, "test_process", False, None, identity,
+                                safe_exception_class(captured) if identity == "missing" else None,
+                                code, False, "test_execution", "confirmed", runner_stage,
+                                "passed", "unknown", None)
 
 
 def write_artifact(path: Path, result: DiagnosticResult) -> None:
@@ -560,7 +619,7 @@ def write_artifact(path: Path, result: DiagnosticResult) -> None:
         "schema": "stox-ci482-diagnostic-v2",
         "stage": result.stage if result.stage in {"preflight", "dependency_setup", "schema_setup", "test_process"} else "unknown",
         "runner_stage": result.runner_stage if result.runner_stage in {"unknown", "runner", "bootstrap", "discovery", "test_execution"} else "unknown",
-        "category": result.category if result.category in {"passed", "unknown", "assertion_failure", "database_exception", "deadlock", "lock_wait_timeout", "process_timeout", "test_skipped", "unclassified_exception", "preflight_failed", "process_start_failed", "phpunit_cli_error", "phpunit_configuration_error", "phpunit_bootstrap_error", "test_discovery_error"} else "unknown",
+        "category": result.category if result.category in {"passed", "unknown", "assertion_failure", "database_exception", "deadlock", "lock_wait_timeout", "process_timeout", "test_skipped", "child_process_exception", "unclassified_exception", "preflight_failed", "process_start_failed", "phpunit_cli_error", "phpunit_configuration_error", "phpunit_bootstrap_error", "test_discovery_error"} else "unknown",
         "exception": result.exception_class if result.exception_class in set(EXCEPTION_CLASSES.values()) else "unknown",
         "sqlstate": result.sqlstate if result.sqlstate and re.fullmatch(r"[0-9A-Z]{5}", result.sqlstate.upper()) else "unknown",
         "timeout": result.timeout,
@@ -569,6 +628,8 @@ def write_artifact(path: Path, result: DiagnosticResult) -> None:
         "junit_identity": result.junit_identity if result.junit_identity in {"target", "missing", "ambiguous", "unknown"} else "unknown",
         "target_discovery": result.target_discovery if result.target_discovery in {"confirmed", "missing", "unknown"} else "unknown",
         "control_status": result.control_status if result.control_status in {"not_run", "passed", "failed"} else "failed",
+        "failure_phase": result.failure_phase if result.failure_phase in {"errored", "failed", "skipped", "passed", "unknown"} else "unknown",
+        "child_process": True if result.child_process is True else False if result.child_process is False else None,
         "positive_control_exception": "PDOException" if result.control_status == "passed" else "unknown",
         "positive_control_sqlstate": "40001" if result.control_status == "passed" else "unknown",
         "positive_control_runner_stage": "test_execution" if result.control_status == "passed" else "unknown",
@@ -590,7 +651,9 @@ def main() -> int:
                             capture_truncated=result.capture_truncated,
                             phpunit_event=result.phpunit_event,
                             target_discovery=result.target_discovery,
-                            runner_stage=result.runner_stage))
+                            runner_stage=result.runner_stage,
+                            failure_phase=result.failure_phase,
+                            child_process=result.child_process))
         artifact = os.environ.get("STOX_DIAGNOSTIC_EVIDENCE_PATH")
         if artifact:
             write_artifact(Path(artifact), result)

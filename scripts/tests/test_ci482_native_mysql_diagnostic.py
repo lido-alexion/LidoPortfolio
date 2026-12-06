@@ -161,6 +161,88 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
             path.write_bytes(ET.tostring(root))
             self.assertEqual(diagnostic.junit_failure_details(path), "")
 
+    def test_target_structured_failure_class_frames_phase_and_child_marker(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "result.xml"
+            root = ET.Element("testsuite", tests="1", errors="1", failures="0", skipped="0")
+            case = ET.SubElement(root, "testcase", classname=diagnostic.TARGET_CLASS, name="testTarget")
+            ET.SubElement(case, "error", type="Error", message=(
+                "control says PDOException /home/runner/private.php:12\n"
+                "at /outside/vendor.php:4\n"
+                f"at {ROOT / 'scripts/tests/test_ci482_native_mysql_diagnostic.py'}:23\n"
+                f"at {ROOT / 'scripts/tests/test_ci482_native_mysql_diagnostic.py'}:24"
+            ))
+            path.write_bytes(ET.tostring(root))
+            exception, state, location, category = diagnostic.target_junit_failure_evidence(path, ROOT)
+            self.assertEqual(exception, "Error")
+            self.assertIsNone(state)
+            self.assertEqual(location, "scripts/tests/test_ci482_native_mysql_diagnostic.py:23")
+            self.assertEqual(category, "unclassified_exception")
+
+            case.find("error").set("type", "Exception")
+            path.write_bytes(ET.tostring(root))
+            exception, state, _location, category = diagnostic.target_junit_failure_evidence(path, ROOT)
+            self.assertEqual(exception, "Exception")
+            self.assertEqual(category, "unclassified_exception")
+            self.assertIsNone(state)
+
+            case.find("error").set(
+                "type", "Symfony\\Component\\Process\\Exception\\ProcessFailedException"
+            )
+            path.write_bytes(ET.tostring(root))
+            exception, state, location, category = diagnostic.target_junit_failure_evidence(path, ROOT)
+            self.assertEqual(exception, "ProcessFailedException")
+            self.assertEqual(category, "child_process_exception")
+            self.assertIsNone(state)
+            self.assertEqual(location, "scripts/tests/test_ci482_native_mysql_diagnostic.py:23")
+
+            self.assertEqual(diagnostic.target_failure_phase(
+                f"Test Errored ({diagnostic.TARGET_CLASS}::testTarget)\n"
+                "Test Errored (SyntheticDiagnosticPositiveControlTest::testKnownFailure)"
+            ), "errored")
+            self.assertEqual(contract.exact_exception_class("\\Exception"), "Exception")
+            self.assertEqual(contract.exact_exception_class("\\Error"), "Error")
+            for suffix, label in (
+                ("ProcessFailedException", "ProcessFailedException"),
+                ("ProcessTimedOutException", "ProcessTimedOutException"),
+                ("ProcessSignaledException", "ProcessSignaledException"),
+                ("ProcessStartFailedException", "ProcessStartFailedException"),
+                ("RuntimeException", "ProcessRuntimeException"),
+                ("LogicException", "ProcessLogicException"),
+                ("InvalidArgumentException", "ProcessInvalidArgumentException"),
+            ):
+                fqcn = "Symfony\\Component\\Process\\Exception\\" + suffix
+                self.assertEqual(contract.exact_exception_class(fqcn), label)
+                self.assertIn(label, contract.CHILD_PROCESS_CLASSES)
+            self.assertIsNone(contract.exact_exception_class("SecretLeakingException"))
+
+    def test_native_target_receipt_ignores_control_like_stdout_for_class_and_sqlstate(self):
+        def native_process(command, *_args):
+            junit_path = Path(command[command.index("--log-junit") + 1])
+            root = ET.Element("testsuite", tests="1", errors="1", failures="0", skipped="0")
+            case = ET.SubElement(root, "testcase", classname=diagnostic.TARGET_CLASS, name="testTarget")
+            ET.SubElement(case, "error", type="Error", message="target-side failure without SQLSTATE")
+            junit_path.write_bytes(ET.tostring(root))
+            return 2, "PDOException SQLSTATE[40001] control-only contamination", False, False
+
+        events = f"Test Errored ({diagnostic.TARGET_CLASS}::testTarget)"
+        with patch.object(diagnostic, "validate_hosted_identity"), patch.object(
+            diagnostic, "validate_source", return_value="snapshot"
+        ), patch.object(diagnostic, "validate_database_environment"), patch.object(
+            diagnostic, "_prepare", return_value=None
+        ), patch.object(diagnostic, "_positive_control", return_value=(True, diagnostic.DiagnosticResult(
+            "passed", None, "test_process", False, None, "target", control_status="passed"
+        ))), patch.object(diagnostic, "_phpunit_discovery", return_value=None), patch.object(
+            diagnostic, "_read_bounded", return_value=(events, False)
+        ), patch.object(diagnostic, "_bounded_capture", side_effect=native_process):
+            result = diagnostic.run(Path("/isolated/source"), hosted_env())
+        self.assertEqual(result.junit_identity, "target")
+        self.assertEqual(result.exception_class, "Error")
+        self.assertIsNone(result.sqlstate)
+        self.assertEqual(result.category, "unclassified_exception")
+        self.assertEqual(result.failure_phase, "errored")
+        self.assertFalse(result.child_process)
+
     def test_sqlstate_category_stack_and_truncation_are_bounded(self):
         raw = "PDOException SQLSTATE[40001] at app/tests/Feature/ExampleTest.php:44 private query"
         self.assertEqual(contract.classify_failure(raw), ("database_exception", "40001"))
@@ -177,7 +259,7 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                          "test=ScreenerVersionAllocationConcurrencyTest identity=missing stage=test_process "
                          "category=database_exception exception=PDOException sqlstate=40001 timeout=false "
                          "truncated=false exit_code=255 location=unknown phpunit_event=unknown "
-                         "target_discovery=unknown runner_stage=unknown")
+                         "target_discovery=unknown runner_stage=unknown failure_phase=unknown child_process=unknown")
         for output in ("SQLSTATE[40001] SQLSTATE[HY000]", "SQLSTATE[123]", "SQLSTATE[]"):
             self.assertIsNone(contract.classify_failure(output)[1])
         line = contract.evidence_line(stage="raw", category="secret", sqlstate="123",
@@ -186,7 +268,8 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
                                       exception_class="SecretLeakingException", exit_code=999)
         self.assertEqual(line, "test=KnownClass identity=ambiguous stage=unknown category=unknown "
                          "exception=unknown sqlstate=unknown timeout=unknown truncated=unknown "
-                         "exit_code=unknown location=unknown phpunit_event=unknown target_discovery=unknown runner_stage=unknown")
+                         "exit_code=unknown location=unknown phpunit_event=unknown target_discovery=unknown "
+                         "runner_stage=unknown failure_phase=unknown child_process=unknown")
 
     def test_phpunit_startup_categories_and_event_fields_are_allowlisted(self):
         samples = (
@@ -462,6 +545,8 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
             self.assertIn('"control_status": "failed"', receipt)
             self.assertIn('"runner_stage": "bootstrap"', receipt)
             self.assertIn('"positive_control_exception": "unknown"', receipt)
+            self.assertIn('"failure_phase": "unknown"', receipt)
+            self.assertIn('"child_process": null', receipt)
             self.assertNotIn("never-upload-this", receipt)
 
             passed = diagnostic.DiagnosticResult(
@@ -472,6 +557,17 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
             self.assertIn('"positive_control_exception": "PDOException"', receipt)
             self.assertIn('"positive_control_sqlstate": "40001"', receipt)
             self.assertIn('"positive_control_runner_stage": "test_execution"', receipt)
+
+            target_failure = diagnostic.DiagnosticResult(
+                "child_process_exception", None, "test_process", False, None, "target",
+                exception_class="ProcessFailedException", control_status="passed",
+                failure_phase="errored", child_process=True,
+            )
+            diagnostic.write_artifact(artifact, target_failure)
+            receipt = artifact.read_text(encoding="utf-8")
+            self.assertIn('"category": "child_process_exception"', receipt)
+            self.assertIn('"failure_phase": "errored"', receipt)
+            self.assertIn('"child_process": true', receipt)
 
     def test_control_rejects_missing_or_malformed_junit_and_wrong_exception(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -565,7 +661,8 @@ class NativeMysqlDiagnosticTests(unittest.TestCase):
         self.assertEqual(result, diagnostic.DiagnosticResult(
             "passed", None, "test_process", False, None, "target", exit_code=0,
             capture_truncated=False, phpunit_event="test_execution", target_discovery="confirmed",
-            runner_stage="unknown", control_status="passed",
+            runner_stage="unknown", control_status="passed", failure_phase="passed",
+            child_process=False,
         ))
         command = execute.call_args_list[0].args[0]
         self.assertEqual(command[:4], diagnostic.PHPUNIT_COMMAND)

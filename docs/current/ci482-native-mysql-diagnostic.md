@@ -86,21 +86,36 @@ fixed-vocabulary JSON artifact even when the positive control fails; the
 workflow uploads it with `if: always()`. A result also emits one fixed-vocabulary line:
 
 ```text
-test=ScreenerVersionAllocationConcurrencyTest identity=<target|missing|ambiguous|unknown> stage=<allowlist|unknown> category=<allowlist|unknown> exception=<allowlisted class|unknown> sqlstate=<five chars|unknown> timeout=<true|false|unknown> truncated=<true|false|unknown> exit_code=<integer|unknown> location=<safe repo path:line|unknown> phpunit_event=<target_discovery|test_execution|unknown> target_discovery=<confirmed|missing|unknown> runner_stage=<runner|bootstrap|discovery|test_execution|unknown>
+test=ScreenerVersionAllocationConcurrencyTest identity=<target|missing|ambiguous|unknown> stage=<allowlist|unknown> category=<allowlist|unknown> exception=<allowlisted class|unknown> sqlstate=<five chars|unknown> timeout=<true|false|unknown> truncated=<true|false|unknown> exit_code=<integer|unknown> location=<safe repo path:line|unknown> phpunit_event=<target_discovery|test_execution|unknown> target_discovery=<confirmed|missing|unknown> runner_stage=<runner|bootstrap|discovery|test_execution|unknown> failure_phase=<errored|failed|skipped|passed|unknown> child_process=<true|false|unknown>
 ```
+
+The receipt also includes `failure_phase=<errored|failed|skipped|passed|unknown>`
+and `child_process=<true|false|unknown>`. These markers come from an exact
+target terminal PHPUnit event and an exact allowlisted Symfony Process
+exception class, respectively. They remain `unknown` when evidence is absent or
+ambiguous.
 
 The `test` field identifies the requested fixed class. `identity` separately
 reports whether JUnit confirmed the target class, found no target cases, found
 ambiguous/malformed evidence, or could not establish identity. A missing JUnit
-file no longer erases a recognizable startup exception category. Exception
-class names are reduced through a fixed allowlist, SQLSTATE is emitted only
-when exactly one valid value exists, and the child exit code is retained.
+file no longer erases a recognizable startup exception category. For a
+confirmed target failure, class labels come only from the structured JUnit
+`type` field on error/failure nodes belonging to the pinned target class. Bare
+PHP `Error` and `Exception`, the allowlisted PHPUnit/Laravel classes, and
+Symfony Process exception classes map to fixed labels; arbitrary class names
+stay unknown. Target SQLSTATE and the first existing allowlisted repository
+frame come from those same target JUnit nodes. Multiple target frames no longer
+erase the first safe frame. Stdout and unrelated event text cannot supply a
+target exception class or SQLSTATE. SQLSTATE is emitted only when exactly one
+valid value exists across target failure nodes, and the child exit code is
+retained. Incomplete, mixed-class, or malformed evidence falls back to unknown.
 `target_discovery=confirmed` means PHPUnit selected the class during preflight;
 only `identity=target` means JUnit proves that a target case actually ran.
 The capture truncation flag distinguishes incomplete output from a missing or
 ambiguous JUnit receipt. JUnit error fields, event records, and process output
-stay private and bounded. A stack location is emitted only when exactly one
-captured location points to an existing repository source file. No raw
+stay private and bounded. A stack location is emitted only when a target
+failure node contains a frame pointing to an existing repository source file;
+the first such safe frame is retained even when later frames also exist. No raw
 exception, SQL, test data,
 credential, hostname, absolute path, or environment value is logged.
 
@@ -127,7 +142,9 @@ positive-control pass/failure behavior including PHPUnit error exit code 2,
 PHPUnit runner/bootstrap/discovery/execution stage parsing,
 CLI/configuration/bootstrap/discovery failures without JUnit,
 exit-2/no-JUnit, malformed or missing outputs, timeout, secrets, and artifact
-retention attempts. The database-version
+retention attempts. Adversarial target receipts cover bare PHP classes,
+allowlisted child-process exceptions, multiple stack frames, and control-like
+stdout contamination. The database-version
 probe is tested with synthetic process results; these tests do not connect to
 MySQL. Hosted execution is intentionally left to the parent review after this
 diagnostic-only diff is accepted for review.

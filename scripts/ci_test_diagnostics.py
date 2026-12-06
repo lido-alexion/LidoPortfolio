@@ -10,6 +10,7 @@ MAX_CAPTURE_BYTES = 256 * 1024
 CATEGORIES = frozenset({
     "passed", "unknown", "assertion_failure", "database_exception", "deadlock",
     "lock_wait_timeout", "process_timeout", "test_skipped",
+    "child_process_exception",
     "unclassified_exception", "preflight_failed", "process_start_failed",
     "phpunit_cli_error", "phpunit_configuration_error", "phpunit_bootstrap_error",
     "test_discovery_error",
@@ -27,12 +28,13 @@ CATEGORY_MARKERS = (
     ("queryexception", "database_exception"),
 )
 EXCEPTION_CLASSES = {
+    "exception": "Exception",
+    "error": "Error",
     "pdoexception": "PDOException",
     "illuminate\\database\\queryexception": "QueryException",
     "illuminate\\database\\deadlockexception": "DeadlockException",
     "illuminate\\database\\lockwaittimeoutexception": "LockWaitTimeoutException",
     "typeerror": "TypeError",
-    "error": "Error",
     "parseerror": "ParseError",
     "errorexception": "ErrorException",
     "reflectionexception": "ReflectionException",
@@ -40,7 +42,19 @@ EXCEPTION_CLASSES = {
     "phpunit\\framework\\skippedtesterror": "SkippedTestError",
     "phpunit\\framework\\exception": "Exception",
     "symfony\\component\\errorhandler\\error\\fatalerror": "FatalError",
+    "symfony\\component\\process\\exception\\processfailedexception": "ProcessFailedException",
+    "symfony\\component\\process\\exception\\processtimedoutexception": "ProcessTimedOutException",
+    "symfony\\component\\process\\exception\\processsignaledexception": "ProcessSignaledException",
+    "symfony\\component\\process\\exception\\processstartfailedexception": "ProcessStartFailedException",
+    "symfony\\component\\process\\exception\\runtimeexception": "ProcessRuntimeException",
+    "symfony\\component\\process\\exception\\logicexception": "ProcessLogicException",
+    "symfony\\component\\process\\exception\\invalidargumentexception": "ProcessInvalidArgumentException",
 }
+CHILD_PROCESS_CLASSES = frozenset({
+    "ProcessFailedException", "ProcessTimedOutException", "ProcessSignaledException",
+    "ProcessStartFailedException", "ProcessRuntimeException", "ProcessLogicException",
+    "ProcessInvalidArgumentException",
+})
 EXCEPTION_RE = re.compile(
     r"(?:(?:Uncaught|Caused by:)\s+)?"
     r"((?:[A-Za-z_][A-Za-z0-9_]*\\)*[A-Za-z_][A-Za-z0-9_]*(?:Exception|Error))(?=[:\s])"
@@ -94,11 +108,49 @@ def safe_exception_class(output: str) -> str | None:
     return next(iter(classes)) if len(classes) == 1 else None
 
 
+def exact_exception_class(class_name: str) -> str | None:
+    """Map one structured class field to a fixed label; never parse prose here."""
+    normalized = class_name.strip().lstrip("\\").casefold()
+    return EXCEPTION_CLASSES.get(normalized)
+
+
+def category_for_exception(exception_class: str | None, evidence: str = "") -> str:
+    """Classify structured target exception evidence with a conservative fallback."""
+    if exception_class in CHILD_PROCESS_CLASSES:
+        return "child_process_exception"
+    if exception_class == "DeadlockException" or "deadlock found" in evidence.casefold():
+        return "deadlock"
+    if exception_class == "LockWaitTimeoutException" or "lock wait timeout" in evidence.casefold():
+        return "lock_wait_timeout"
+    if exception_class in {"PDOException", "QueryException"}:
+        return "database_exception"
+    if exception_class in {"AssertionFailedError", "AssertionError"}:
+        return "assertion_failure"
+    if exception_class == "SkippedTestError":
+        return "test_skipped"
+    if exception_class is not None:
+        return "unclassified_exception"
+    return "unknown"
+
+
 def safe_location(output: str, repository_root: Path) -> str | None:
     matches = list(LOCATION_RE.finditer(output))
     if len(matches) != 1:
         return None
-    raw, raw_line = matches[0].groups()
+    return _safe_location_match(matches[0], repository_root)
+
+
+def safe_first_location(output: str, repository_root: Path) -> str | None:
+    """Return the first existing allowlisted repository frame in target evidence."""
+    for match in LOCATION_RE.finditer(output):
+        location = _safe_location_match(match, repository_root)
+        if location is not None:
+            return location
+    return None
+
+
+def _safe_location_match(match: re.Match[str], repository_root: Path) -> str | None:
+    raw, raw_line = match.groups()
     normalized = raw.replace("\\", "/")
     root = repository_root.resolve()
     root_prefix = root.as_posix().rstrip("/") + "/"
@@ -126,7 +178,8 @@ def evidence_line(*, stage: str | None, category: str | None, sqlstate: str | No
                   junit_identity: str | None = None, exception_class: str | None = None,
                   exit_code: int | None = None, capture_truncated: bool | None = None,
                   phpunit_event: str | None = None, target_discovery: str | None = None,
-                  runner_stage: str | None = None) -> str:
+                  runner_stage: str | None = None, failure_phase: str | None = None,
+                  child_process: bool | None = None) -> str:
     safe_stage = stage if stage in STAGES else "unknown"
     safe_category = category if category in CATEGORIES else "unknown"
     safe_test = test_identity if test_identity and re.fullmatch(r"[A-Za-z0-9_]{1,100}", test_identity) else "unknown"
@@ -139,6 +192,8 @@ def evidence_line(*, stage: str | None, category: str | None, sqlstate: str | No
     safe_event = phpunit_event if phpunit_event in {"target_discovery", "test_execution"} else "unknown"
     safe_discovery = target_discovery if target_discovery in {"confirmed", "missing", "unknown"} else "unknown"
     safe_runner_stage = runner_stage if runner_stage in {"unknown", "runner", "bootstrap", "discovery", "test_execution"} else "unknown"
+    safe_failure_phase = failure_phase if failure_phase in {"errored", "failed", "skipped", "passed", "unknown"} else "unknown"
+    safe_child_process = "true" if child_process is True else "false" if child_process is False else "unknown"
     safe_location = "unknown"
     if location:
         path, sep, raw_line = location.rpartition(":")
@@ -150,4 +205,5 @@ def evidence_line(*, stage: str | None, category: str | None, sqlstate: str | No
     return (f"test={safe_test} identity={safe_identity} stage={safe_stage} category={safe_category} "
             f"exception={safe_exception} sqlstate={safe_state} timeout={safe_timeout} truncated={safe_truncated} "
             f"exit_code={safe_exit} location={safe_location} phpunit_event={safe_event} "
-            f"target_discovery={safe_discovery} runner_stage={safe_runner_stage}")
+            f"target_discovery={safe_discovery} runner_stage={safe_runner_stage} "
+            f"failure_phase={safe_failure_phase} child_process={safe_child_process}")
