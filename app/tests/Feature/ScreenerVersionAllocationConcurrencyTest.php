@@ -162,7 +162,9 @@ class ScreenerVersionAllocationConcurrencyTest extends TestCase
         $expectedParent['definition'] = $versions[1]->definition_json;
         self::assertSame(DefinitionHasher::hash($expectedParent), $versions[1]->definition_hash);
         self::assertSame(DefinitionHasher::hash($expectedWorker), $versions[2]->definition_hash);
-        self::assertSame($this->definition(50), $versions[1]->definition_json);
+        // JSON objects are unordered; retain strict scalar, list-order and shape checks.
+        self::assertSame(self::canonicalJsonStructure($this->definition(50)),
+            self::canonicalJsonStructure($versions[1]->definition_json));
         self::assertSame(60, $versions[2]->definition_json['root']['right']['value']);
         self::assertSame($expectedWorker['definition'], $versions[2]->definition_json);
         self::assertSame($versions[2]->definition_hash, $final->definition_hash);
@@ -214,7 +216,8 @@ class ScreenerVersionAllocationConcurrencyTest extends TestCase
             $final->fresh(), $artifactVersion->load('artifact'), $pinnedDefinition, $pinnedScope,
         );
         self::assertSame((int) $artifactVersion->id, (int) $pinnedSnapshot->metadata_json['reusable_artifact_version_id']);
-        self::assertSame($pinnedDefinition, $pinnedSnapshot->definition_json);
+        self::assertSame(self::canonicalJsonStructure($pinnedDefinition),
+            self::canonicalJsonStructure($pinnedSnapshot->definition_json));
         self::assertSame('index', $pinnedSnapshot->scope);
         self::assertNull($pinnedSnapshot->watchlist_id);
         self::assertSame('NIFTY50', $pinnedSnapshot->index_symbol);
@@ -224,6 +227,40 @@ class ScreenerVersionAllocationConcurrencyTest extends TestCase
         self::assertSame($projectionBeforeDependencyCapture, $final->fresh()->only([
             'definition_json', 'scope', 'watchlist_id', 'index_symbol', 'artifact_version', 'definition_hash',
         ]));
+    }
+
+    public function test_json_definition_comparison_preserves_shape_types_and_list_order(): void
+    {
+        $expected = ['root' => ['conditions' => [['value' => 1, 'type' => 'constant'], ['value' => 2]]]];
+        $reordered = ['root' => ['conditions' => [['type' => 'constant', 'value' => 1], ['value' => 2]]]];
+        self::assertSame(self::canonicalJsonStructure($expected), self::canonicalJsonStructure($reordered));
+
+        foreach ([
+            ['root' => ['conditions' => [['value' => '1', 'type' => 'constant'], ['value' => 2]]]],
+            ['root' => ['conditions' => [['value' => 1.0, 'type' => 'constant'], ['value' => 2]]]],
+            ['root' => ['conditions' => [['value' => true, 'type' => 'constant'], ['value' => 2]]]],
+            ['root' => ['conditions' => [['value' => 2], ['value' => 1, 'type' => 'constant']]]],
+            ['root' => ['conditions' => [['value' => 1], ['value' => 2]]]],
+            ['root' => ['conditions' => [1 => ['value' => 2], 0 => ['value' => 1, 'type' => 'constant']]]],
+        ] as $different) {
+            self::assertNotSame(self::canonicalJsonStructure($expected), self::canonicalJsonStructure($different));
+        }
+    }
+
+    private static function canonicalJsonStructure(mixed $value): array
+    {
+        if (! is_array($value)) {
+            return ['scalar', $value];
+        }
+
+        if (array_is_list($value)) {
+            return ['list', array_map(self::canonicalJsonStructure(...), $value)];
+        }
+
+        // Tag before sorting so an object-like numeric map cannot become a list.
+        ksort($value, SORT_STRING);
+
+        return ['object', array_map(self::canonicalJsonStructure(...), $value)];
     }
 
     private function requireDedicatedNativeMysql(): void
