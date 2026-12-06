@@ -1,0 +1,81 @@
+name: "CI #482 native MySQL diagnostic (non-gating)"
+
+on:
+  pull_request:
+    branches: [master]
+    types: [opened, reopened, synchronize, ready_for_review]
+    paths:
+      - .github/workflows/ci482-native-mysql-diagnostic.yml
+      - scripts/ci482_native_mysql_diagnostic.py
+      - scripts/ci_test_diagnostics.py
+      - scripts/tests/test_ci482_native_mysql_diagnostic.py
+      - docs/current/ci482-native-mysql-diagnostic.md
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci482-native-mysql-diagnostic-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  isolated-native-mysql-diagnostic:
+    name: "PR candidate: isolated PR496 source diagnostic"
+    if: github.event.pull_request.base.ref == 'master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_DATABASE: lidoportfolio_ci
+          MYSQL_ROOT_PASSWORD: root
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -proot"
+          --health-interval=10s
+          --health-timeout=5s
+          --health-retries=10
+    env:
+      STOX_DIAGNOSTIC_SOURCE_SHA: 8bd0e92db1c1b18f65387a59472fccd574e9f1ac
+      APP_ENV: testing
+      DB_CONNECTION: mysql
+      DB_HOST: 127.0.0.1
+      DB_PORT: 3306
+      DB_DATABASE: lidoportfolio_ci
+      DB_USERNAME: root
+      DB_PASSWORD: root
+      DB_URL: ''
+      DB_SOCKET: ''
+    steps:
+      - name: Check out this diagnostic PR workflow source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: ${{ github.sha }}
+      - name: Set up PHP
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962
+        with:
+          php-version: '8.4'
+          extensions: curl, fileinfo, mbstring, opentelemetry, pdo_mysql, pdo_sqlite, xml, zlib
+          coverage: none
+          tools: composer
+      - name: Check out the exact reviewed PR496 source without credentials
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 8bd0e92db1c1b18f65387a59472fccd574e9f1ac
+          path: diagnostic-source
+      - name: Run fixed single-class diagnostic
+        env:
+          STOX_DIAGNOSTIC_EVIDENCE_PATH: ${{ runner.temp }}/ci482-native-mysql-evidence-${{ github.run_id }}-${{ github.run_attempt }}/evidence.json
+        run: python3 scripts/ci482_native_mysql_diagnostic.py diagnostic-source
+      - name: Upload sanitized diagnostic evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ci482-native-mysql-diagnostic-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci482-native-mysql-evidence-${{ github.run_id }}-${{ github.run_attempt }}/evidence.json
+          if-no-files-found: error
+          retention-days: 14
