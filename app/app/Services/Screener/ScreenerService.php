@@ -12,6 +12,7 @@ use App\Services\ExternalStockLinkService;
 use App\Services\IndexCatalogService;
 use App\Services\Indicators\IndicatorRegistry;
 use Illuminate\Support\Collection;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Validation\ValidationException;
 use InvalidArgumentException;
 
@@ -160,27 +161,30 @@ class ScreenerService
      */
     public function update(Screener $screener, array $input): array
     {
-        $this->assertLegacyMutable($screener);
-        if ($screener->artifact_status === ArtifactStatus::ARCHIVED) {
-            throw ValidationException::withMessages([
-                'screener' => 'Archived screeners are read-only. Create a new screener to make changes.',
-            ]);
-        }
-        $profile = PortfolioProfile::query()->findOrFail($screener->profile_id);
-        $previousHash = $screener->definition_hash;
-        $data = $this->normalizeInput($profile, $input, $screener);
-        $screener->fill($data);
+        return DB::transaction(function () use ($screener, $input): array {
+            $screener = Screener::query()->lockForUpdate()->findOrFail($screener->id);
+            $this->assertLegacyMutable($screener);
+            if ($screener->artifact_status === ArtifactStatus::ARCHIVED) {
+                throw ValidationException::withMessages([
+                    'screener' => 'Archived screeners are read-only. Create a new screener to make changes.',
+                ]);
+            }
+            $profile = PortfolioProfile::query()->findOrFail($screener->profile_id);
+            $previousHash = $screener->definition_hash;
+            $data = $this->normalizeInput($profile, $input, $screener);
+            $screener->fill($data);
 
-        // Semantic version bump preserves prior backtest caches keyed by screener_version_id (FEAT-064 WP-03).
-        $screener->save();
+            // Keep the Screener row lock through both the projection write and
+            // version allocation so dependency snapshots cannot claim the same number.
+            $screener->save();
+            $screener = $this->versioning->afterUpdate(
+                $screener->fresh(),
+                $previousHash,
+                isset($input['change_notes']) ? (string) $input['change_notes'] : null
+            );
 
-        $screener = $this->versioning->afterUpdate(
-            $screener->fresh(),
-            $previousHash,
-            isset($input['change_notes']) ? (string) $input['change_notes'] : null
-        );
-
-        return $this->format($screener->fresh(['watchlist:id,name']));
+            return $this->format($screener->fresh(['watchlist:id,name']));
+        });
     }
 
     public function archive(Screener $screener): void
