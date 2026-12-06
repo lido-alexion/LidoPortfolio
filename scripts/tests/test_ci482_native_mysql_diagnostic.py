@@ -44,7 +44,7 @@ def junit(*, classname=None, skipped=False, failed=False, tests=1):
 
 class NativeMysqlDiagnosticTests(unittest.TestCase):
     def test_fixed_test_source_is_exact_pr496_commit(self):
-        self.assertEqual(diagnostic.EXPECTED_SOURCE, "8bd0e92db1c1b18f65387a59472fccd574e9f1ac")
+        self.assertEqual(diagnostic.EXPECTED_SOURCE, "b326f7373c9d62b1b61700c5f127016a6469e485")
 
     def test_pr_workflow_provenance_and_fixed_hosted_database_are_required(self):
         diagnostic.validate_hosted_identity(hosted_env())

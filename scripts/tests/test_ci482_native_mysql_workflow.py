@@ -26,7 +26,7 @@ class NativeMysqlWorkflowTests(unittest.TestCase):
         self.assertEqual(diagnostic_php["extensions"], canonical_php["extensions"])
         self.assertEqual(diagnostic_php["tools"], canonical_php["tools"])
         self.assertEqual(job["name"], "PR candidate: isolated PR496 source diagnostic")
-        self.assertEqual(job["env"]["STOX_DIAGNOSTIC_SOURCE_SHA"], "8bd0e92db1c1b18f65387a59472fccd574e9f1ac")
+        self.assertEqual(job["env"]["STOX_DIAGNOSTIC_SOURCE_SHA"], "b326f7373c9d62b1b61700c5f127016a6469e485")
         self.assertEqual(job["env"]["DB_HOST"], "127.0.0.1")
         self.assertEqual(job["env"]["DB_DATABASE"], "lidoportfolio_ci")
         self.assertEqual(job["env"]["DB_PASSWORD"], "root")
@@ -36,7 +36,7 @@ class NativeMysqlWorkflowTests(unittest.TestCase):
         steps = job["steps"]
         source_checkout = next(step for step in steps if step.get("name", "").startswith("Check out the exact"))
         self.assertIn("PR496", source_checkout["name"])
-        self.assertEqual(source_checkout["with"]["ref"], "8bd0e92db1c1b18f65387a59472fccd574e9f1ac")
+        self.assertEqual(source_checkout["with"]["ref"], "b326f7373c9d62b1b61700c5f127016a6469e485")
         self.assertEqual(source_checkout["with"].get("persist-credentials"), "false")
         self.assertFalse(any("secrets." in str(step) or "deploy" in step.get("name", "").casefold()
                              for step in steps))

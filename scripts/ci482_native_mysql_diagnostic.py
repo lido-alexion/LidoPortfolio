@@ -22,7 +22,7 @@ from ci_test_diagnostics import (
 )
 
 
-EXPECTED_SOURCE = "8bd0e92db1c1b18f65387a59472fccd574e9f1ac"
+EXPECTED_SOURCE = "b326f7373c9d62b1b61700c5f127016a6469e485"
 EXPECTED_REPOSITORY = "lido-alexion/LidoPortfolio"
 WORKFLOW_PATH = ".github/workflows/ci482-native-mysql-diagnostic.yml"
 TARGET_FILE = "tests/Feature/ScreenerVersionAllocationConcurrencyTest.php"

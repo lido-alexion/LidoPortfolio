@@ -38,7 +38,7 @@ jobs:
           --health-timeout=5s
           --health-retries=10
     env:
-      STOX_DIAGNOSTIC_SOURCE_SHA: 8bd0e92db1c1b18f65387a59472fccd574e9f1ac
+      STOX_DIAGNOSTIC_SOURCE_SHA: b326f7373c9d62b1b61700c5f127016a6469e485
       APP_ENV: testing
       DB_CONNECTION: mysql
       DB_HOST: 127.0.0.1
@@ -65,7 +65,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 8bd0e92db1c1b18f65387a59472fccd574e9f1ac
+          ref: b326f7373c9d62b1b61700c5f127016a6469e485
           path: diagnostic-source
       - name: Run fixed single-class diagnostic
         env:

@@ -2,12 +2,14 @@
 
 This is a non-gating, non-deploying pull request check for one fresh reproduction
 of `ScreenerVersionAllocationConcurrencyTest` from the fixed reviewed PR496
-source commit `8bd0e92db1c1b18f65387a59472fccd574e9f1ac`. The pull request merge
+source commit `b326f7373c9d62b1b61700c5f127016a6469e485`. The pull request merge
 commit that supplies this workflow is the diagnostic candidate identity. GitHub
 records it separately; it is never used as the tested source. This check does
 not change canonical CI, release policy, or the production deploy workflow. A
 fresh reproduction is not a reconstruction of the discarded exception from any
 earlier run.
+
+The preceding exact-source diagnostic against `8bd0e92db1c1b18f65387a59472fccd574e9f1ac` confirmed a fixture `ValidationException`. This successor is pinned to the corrected PR496 head to localize the remaining assertion failure. It preserves the same positive control, private capture, and sanitized source-frame evidence boundary.
 
 The local #441 investigation and proposed owner handoff are recorded in
 [the 2026-12-06 root-cause report](ci441-pr496-native-mysql-root-cause-20261206.md).
@@ -138,7 +140,7 @@ credential, hostname, absolute path, or environment value is logged.
 
 | Contract | This diagnostic provides | Remaining evidence / reuse |
 | --- | --- | --- |
-| Exact candidate | Fixed tested source SHA `8bd0e92db1c1b18f65387a59472fccd574e9f1ac`; diagnostic PR merge SHA is recorded separately by the provider | Does not qualify the PR merge candidate or current master for release |
+| Exact candidate | Fixed tested source SHA `b326f7373c9d62b1b61700c5f127016a6469e485`; diagnostic PR merge SHA is recorded separately by the provider | Does not qualify the PR merge candidate or current master for release |
 | Test policy | Fixed MySQL 8.4 service and one test class | Diagnostic policy is scoped only to reproduction; canonical policy remains authoritative |
 | Inventory | JUnit records the exact executed cases for the target class | Reuse canonical #482 `artifact-evidence.json` and independent same-attempt inventory artifacts for full PHPUnit inventory; this route does not regenerate or replace them |
 | Provider run | GitHub records this check's run, job, SHA, and attempt | Keep run/job/attempt identity when reporting the result; this check has no `workflow_run` collector or provider API access |
