@@ -3,10 +3,12 @@
 import argparse
 import collections
 import json
+import math
 import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -26,6 +28,252 @@ DEFAULTS = {
     "ALERT_COOLDOWN_MINUTES": "60", "HEARTBEAT_URL": "",
 }
 MAX_LINE = 8192
+LIDO_STATUS_DIRECTORY = "/var/lib/vps-health/lido-status-v3"
+LIDO_STATUS_FILENAME = "lido-status-v3.json"
+LIDO_STATUS_MAX_BYTES = 2 * 1024 * 1024
+LIDO_LAST_OBSERVED_AT = None
+
+def _lido_unavailable():
+    return {"schema_version": 3, "availability": "unavailable", "observed_at": None,
+            "service_state": "unknown", "boot_state": "unknown", "reconciliation_state": "unknown",
+            "last_success_fresh": False, "release_identity_state": "unknown",
+            "service_cycle_state": "unknown", "process_liveness": "unknown", "snapshot": None}
+
+class LidoSnapshotError(ValueError):
+    pass
+
+def _unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise LidoSnapshotError("duplicate JSON field")
+        result[key] = value
+    return result
+
+def _lido_number(value, *, nullable=False, integer=False):
+    if nullable and value is None:
+        return True
+    return (not isinstance(value, bool) and isinstance(value, (int, float)) and
+            (not isinstance(value, float) or math.isfinite(value)) and
+            (not integer or (isinstance(value, int) and value >= 0)))
+
+def validate_lido_snapshot(snapshot):
+    """Validate the fixed, sanitized schema-v3 collector contract."""
+    def keys(value, expected):
+        if not isinstance(value, dict) or set(value) != set(expected):
+            raise LidoSnapshotError("invalid schema-v3 fields")
+    keys(snapshot, ("schema_version", "observed_at", "service", "boot", "reconciliation",
+                    "database", "pending_counts", "supervisors", "event_integration", "errors"))
+    if type(snapshot["schema_version"]) is not int or snapshot["schema_version"] != 3 or not _lido_number(snapshot["observed_at"]):
+        raise LidoSnapshotError("invalid schema-v3 header")
+    identifier = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
+    repository = re.compile(r"[a-z0-9.-]+(?::[0-9]{1,5})?/[a-z0-9._/-]+\Z")
+    specs = {
+        "service": ({"state", "observed_at", "age_seconds", "freshness", "boot_enabled", "restart_count"}, {"active", "inactive", "failed", "unknown"}),
+        "boot": ({"state", "observed_at", "age_seconds", "freshness", "enabled"}, {"healthy", "inactive", "failed", "unknown"}),
+        "reconciliation": ({"state", "observed_at", "age_seconds", "freshness", "last_success_at", "cycle_count", "version"}, {"healthy", "failed", "unknown"}),
+    }
+    for name, (fields, states) in specs.items():
+        item = snapshot[name]; keys(item, fields)
+        if (not isinstance(item["state"], str) or item["state"] not in states or
+                not isinstance(item["freshness"], str) or item["freshness"] not in {"fresh", "stale", "unknown"}):
+            raise LidoSnapshotError("invalid evidence state")
+        if not _lido_number(item["observed_at"], nullable=True) or not _lido_number(item["age_seconds"], nullable=True, integer=True):
+            raise LidoSnapshotError("invalid evidence timestamp")
+    if snapshot["service"]["boot_enabled"] is not None and type(snapshot["service"]["boot_enabled"]) is not bool:
+        raise LidoSnapshotError("invalid service boot evidence")
+    if not _lido_number(snapshot["service"]["restart_count"], nullable=True, integer=True):
+        raise LidoSnapshotError("invalid restart count")
+    if snapshot["boot"]["enabled"] is not None and type(snapshot["boot"]["enabled"]) is not bool:
+        raise LidoSnapshotError("invalid boot persistence")
+    rec = snapshot["reconciliation"]
+    if not _lido_number(rec["last_success_at"], nullable=True) or not _lido_number(rec["cycle_count"], nullable=True, integer=True):
+        raise LidoSnapshotError("invalid reconciliation evidence")
+    if rec["version"] is not None and (not isinstance(rec["version"], str) or not identifier.fullmatch(rec["version"])):
+        raise LidoSnapshotError("invalid release identity")
+    keys(snapshot["database"], ("last_mutation_at", "last_mutation_age_seconds"))
+    if not _lido_number(snapshot["database"]["last_mutation_at"], nullable=True) or not _lido_number(snapshot["database"]["last_mutation_age_seconds"], nullable=True, integer=True):
+        raise LidoSnapshotError("invalid database evidence")
+    counts = snapshot["pending_counts"]
+    if not isinstance(counts, dict) or len(counts) > 8192 or any(not isinstance(k, str) or not identifier.fullmatch(k) or not _lido_number(v, integer=True) for k, v in counts.items()):
+        raise LidoSnapshotError("invalid pending counts")
+    supervisors = snapshot["supervisors"]
+    if not isinstance(supervisors, list) or len(supervisors) > 500:
+        raise LidoSnapshotError("invalid supervisor inventory")
+    work_total = 0
+    for supervisor in supervisors:
+        keys(supervisor, ("supervisor_id", "project", "generation", "lifecycle", "heartbeat_age_seconds", "legacy_unmapped", "legacy_inventory", "responsibilities", "task_evidence"))
+        if not isinstance(supervisor["supervisor_id"], str) or not identifier.fullmatch(supervisor["supervisor_id"]):
+            raise LidoSnapshotError("invalid supervisor id")
+        if not isinstance(supervisor["lifecycle"], str) or supervisor["lifecycle"] not in {"active", "stale", "inactive", "orphaned", "suspended", "completed", "deboarded", "unknown"}:
+            raise LidoSnapshotError("invalid lifecycle")
+        if not isinstance(supervisor["legacy_inventory"], str) or supervisor["legacy_inventory"] not in {"declared", "unmapped", "reviewed", "unavailable", "unknown"}:
+            raise LidoSnapshotError("invalid legacy inventory")
+        if supervisor["project"] is not None and (not isinstance(supervisor["project"], str) or not identifier.fullmatch(supervisor["project"])):
+            raise LidoSnapshotError("invalid project identifier")
+        if supervisor["legacy_unmapped"] is not None and type(supervisor["legacy_unmapped"]) is not bool:
+            raise LidoSnapshotError("invalid legacy state")
+        for field in ("generation", "heartbeat_age_seconds"):
+            if not _lido_number(supervisor[field], nullable=True, integer=True):
+                raise LidoSnapshotError("invalid supervisor evidence")
+        works = supervisor["responsibilities"]
+        if not isinstance(works, list) or len(works) > 2000:
+            raise LidoSnapshotError("invalid responsibility list")
+        work_total += len(works)
+        if work_total > 2000:
+            raise LidoSnapshotError("responsibility list exceeds limit")
+        for work in works:
+            if not isinstance(work, dict) or work.get("kind") not in {"issue", "work"}:
+                raise LidoSnapshotError("invalid responsibility")
+            expected = {"kind", "generation", "conflict", "repository", "issue"} if work["kind"] == "issue" else {"kind", "generation", "conflict", "project", "work_id"}
+            keys(work, expected)
+            if type(work["conflict"]) is not bool or not _lido_number(work["generation"], integer=True):
+                raise LidoSnapshotError("invalid responsibility evidence")
+            if work["kind"] == "issue":
+                if (not isinstance(work["repository"], str) or len(work["repository"]) > 512 or
+                        not repository.fullmatch(work["repository"]) or any(part in {".", ".."} for part in work["repository"].split("/")) or
+                        not _lido_number(work["issue"], integer=True) or work["issue"] == 0):
+                    raise LidoSnapshotError("invalid issue responsibility")
+            elif (not isinstance(work["project"], str) or not identifier.fullmatch(work["project"]) or
+                  not isinstance(work["work_id"], str) or not identifier.fullmatch(work["work_id"])):
+                raise LidoSnapshotError("invalid work responsibility")
+    for item in supervisors:
+        evidence = item["task_evidence"]
+        keys(evidence, ("running", "attempted", "dispatch_intents", "pending_counts", "process_liveness"))
+        if not isinstance(evidence["process_liveness"], str) or evidence["process_liveness"] != "unknown":
+            raise LidoSnapshotError("process liveness is not reported by schema v3")
+        for field in ("running", "attempted", "dispatch_intents"):
+            if not _lido_number(evidence[field], nullable=True, integer=True):
+                raise LidoSnapshotError("invalid task evidence")
+        if evidence["pending_counts"] is not None:
+            keys(evidence["pending_counts"], ("ready", "awaiting_approval", "needs_review"))
+            if any(not _lido_number(v, integer=True) for v in evidence["pending_counts"].values()):
+                raise LidoSnapshotError("invalid task counts")
+    if not isinstance(snapshot["event_integration"], str) or snapshot["event_integration"] not in {"unknown", "not_implemented"}:
+        raise LidoSnapshotError("invalid event integration")
+    if not isinstance(snapshot["errors"], list) or len(snapshot["errors"]) > 4096 or any(not isinstance(e, str) or not re.fullmatch(r"[a-z0-9_]{1,80}", e) for e in snapshot["errors"]):
+        raise LidoSnapshotError("invalid collector errors")
+    return snapshot
+
+def read_lido_snapshot(now_epoch=None):
+    """Read only the approved fixed file, rejecting symlinks and partial writes."""
+    now_epoch = time.time() if now_epoch is None else now_epoch
+    try:
+        dfd = os.open("/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            for part in LIDO_STATUS_DIRECTORY.strip("/").split("/"):
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dfd)
+                os.close(dfd); dfd = next_fd
+        except BaseException:
+            os.close(dfd)
+            raise
+        try:
+            directory_info = os.fstat(dfd)
+            if directory_info.st_uid != os.geteuid() or directory_info.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                raise LidoSnapshotError("unsafe snapshot directory")
+            info = os.stat(LIDO_STATUS_FILENAME, dir_fd=dfd, follow_symlinks=False)
+            def safe_file(item):
+                return (stat.S_ISREG(item.st_mode) and item.st_uid == os.geteuid() and item.st_nlink == 1 and
+                        0 < item.st_size <= LIDO_STATUS_MAX_BYTES and not item.st_mode & (stat.S_IWGRP | stat.S_IWOTH))
+            if not safe_file(info):
+                raise LidoSnapshotError("unsafe snapshot file")
+            # Avoid blocking if the target is swapped to a FIFO before open.
+            fd = os.open(LIDO_STATUS_FILENAME, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, dir_fd=dfd)
+            try:
+                before = os.fstat(fd)
+                sig = lambda item: (item.st_dev, item.st_ino, item.st_size, item.st_mtime_ns, item.st_ctime_ns)
+                if not safe_file(before) or sig(before) != sig(info):
+                    raise LidoSnapshotError("snapshot changed during open")
+                chunks = []; remaining = LIDO_STATUS_MAX_BYTES + 1
+                while remaining:
+                    chunk = os.read(fd, min(65536, remaining))
+                    if not chunk: break
+                    chunks.append(chunk); remaining -= len(chunk)
+                payload = b"".join(chunks); after = os.fstat(fd)
+                path_after = os.stat(LIDO_STATUS_FILENAME, dir_fd=dfd, follow_symlinks=False)
+                if (not safe_file(after) or not safe_file(path_after) or len(payload) != before.st_size or
+                        sig(before) != sig(after) or sig(before) != sig(path_after)):
+                    raise LidoSnapshotError("snapshot changed during read")
+            finally:
+                os.close(fd)
+        finally:
+            os.close(dfd)
+        text = payload.decode("utf-8")
+        depth = 0; quoted = False; escaped = False
+        for char in text:
+            if quoted:
+                if escaped: escaped = False
+                elif char == "\\": escaped = True
+                elif char == '"': quoted = False
+            elif char == '"': quoted = True
+            elif char in "[{":
+                depth += 1
+                if depth > 32: raise LidoSnapshotError("JSON nesting exceeds limit")
+            elif char in "]}": depth -= 1
+        snapshot = validate_lido_snapshot(json.loads(text, object_pairs_hook=_unique_json_object,
+            parse_constant=lambda value: (_ for _ in ()).throw(LidoSnapshotError("invalid JSON number"))))
+        observed = snapshot["observed_at"]
+        if observed > now_epoch or now_epoch - observed > 120:
+            raise LidoSnapshotError("snapshot stale or future dated")
+        return snapshot
+    except (OSError, ValueError, TypeError, json.JSONDecodeError, RecursionError, OverflowError):
+        return _lido_unavailable()
+
+def lido_dashboard_status(now_epoch=None):
+    """Derive independent source freshness without treating task rows as liveness."""
+    global LIDO_LAST_OBSERVED_AT
+    now_epoch = time.time() if now_epoch is None else now_epoch
+    snapshot = read_lido_snapshot(now_epoch)
+    if snapshot.get("availability") == "unavailable":
+        return snapshot
+    observed = snapshot["observed_at"]
+    if LIDO_LAST_OBSERVED_AT is not None and observed <= LIDO_LAST_OBSERVED_AT:
+        return _lido_unavailable()
+    LIDO_LAST_OBSERVED_AT = observed
+    def fresh(item, limit):
+        stamp_value = item.get("observed_at")
+        age = item.get("age_seconds")
+        return (_lido_number(stamp_value) and stamp_value <= observed and stamp_value <= now_epoch and
+                now_epoch - stamp_value <= limit and item.get("freshness") == "fresh" and
+                type(age) is int and age == int(observed - stamp_value))
+    service, boot, reconciliation = snapshot["service"], snapshot["boot"], snapshot["reconciliation"]
+    service_fresh = fresh(service, 120)
+    boot_fresh = fresh(boot, 120)
+    rec_fresh = fresh(reconciliation, 450)
+    service_state = service["state"] if service_fresh and service["state"] in {"active", "inactive", "failed", "unknown"} else "unknown"
+    boot_state = "unknown"
+    if boot_fresh and type(boot["enabled"]) is bool:
+        if boot["state"] == "healthy" and boot["enabled"]: boot_state = "healthy"
+        elif boot["state"] == "inactive" and not boot["enabled"]: boot_state = "inactive"
+    success = reconciliation["last_success_at"]
+    success_fresh = (rec_fresh and _lido_number(success) and success <= now_epoch and
+                     success <= observed and success <= reconciliation["observed_at"] and now_epoch - success <= 450)
+    rec_state = reconciliation["state"] if rec_fresh else "unknown"
+    if rec_state == "healthy" and not success_fresh: rec_state = "unknown"
+    version = reconciliation["version"]
+    identity_errors = {"service_release_identity_unavailable", "service_release_attestation_invalid", "service_release_attestation_mismatch"}
+    release_verified = (service_fresh and rec_fresh and service_state == "active" and
+                        version == "c8007328dd5429d2ee4a6d9fd667866baca5031c" and not (set(snapshot["errors"]) & identity_errors))
+    restart_valid = type(service["restart_count"]) is int and service["restart_count"] >= 0
+    cycles_valid = type(reconciliation["cycle_count"]) is int and reconciliation["cycle_count"] > 0
+    if service_state in {"inactive", "failed"}: cycle_state = service_state
+    elif service_state == "active" and rec_state == "failed": cycle_state = "failed"
+    elif service_state == "active" and rec_state == "healthy" and success_fresh and restart_valid and cycles_valid and release_verified: cycle_state = "healthy"
+    else: cycle_state = "unknown"
+    valid_until = observed + 120
+    service_until = min(valid_until, service["observed_at"] + 120 if _lido_number(service["observed_at"]) else valid_until)
+    boot_until = min(valid_until, boot["observed_at"] + 120 if _lido_number(boot["observed_at"]) else valid_until)
+    rec_until = min(valid_until, reconciliation["observed_at"] + 450 if _lido_number(reconciliation["observed_at"]) else valid_until)
+    success_until = min(valid_until, success + 450 if _lido_number(success) else valid_until)
+    return {"schema_version": 3, "availability": "available", "observed_at": observed,
+            "evaluated_at": now_epoch, "valid_until": valid_until,
+            "service_state": service_state, "service_fresh": service_fresh, "service_valid_until": service_until,
+            "boot_state": boot_state, "boot_fresh": boot_fresh, "boot_valid_until": boot_until,
+            "reconciliation_state": rec_state, "reconciliation_fresh": rec_fresh, "reconciliation_valid_until": rec_until,
+            "last_success_fresh": bool(success_fresh), "last_success_valid_until": success_until,
+            "release_identity_state": "verified" if release_verified else "unknown",
+            "service_cycle_state": cycle_state, "service_cycle_valid_until": min(service_until, rec_until, success_until),
+            "process_liveness": "unknown", "snapshot": snapshot}
 
 def cfg(k): return os.environ.get("VPS_HEALTH_" + k, DEFAULTS.get(k, ""))
 def now(): return datetime.now(timezone.utc)
@@ -388,7 +636,7 @@ def summary(directory):
             "channels":channel_status(state.get("last_notification_status"))}
 def check(directory):
     prune_diagnostics(directory)
-    m=collect(); state=read_state(directory); hist=state.get("history", [])
+    m=collect(); m["lido_status"] = lido_dashboard_status(); state=read_state(directory); hist=state.get("history", [])
     elapsed = time.time() - hist[-1].get("epoch", time.time()) if hist else 0
     current_io = m.pop("_disk_io_counters", None)
     m["disk_io"] = disk_io_rate(current_io, state.get("_disk_io_counters"), elapsed)

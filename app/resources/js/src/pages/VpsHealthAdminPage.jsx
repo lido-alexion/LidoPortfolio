@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
     CartesianGrid,
     Legend,
@@ -11,6 +11,7 @@ import {
 } from 'recharts';
 import api from '../api';
 import { formatVpsSampleAge, getVpsFpmStatus, getVpsHealthMetricStatus, getVpsSampleAgeStatus, VPS_HEALTH_STATUS } from './vpsHealthMetricStatus';
+import { currentLidoStatus, formatLidoAge, RequestSequence, scheduleLidoExpiry, withTimeout } from './lidoStatus';
 
 const RANGE_OPTIONS = [
     { hours: 1, label: '1 hour' },
@@ -310,20 +311,33 @@ export default function VpsHealthAdminPage() {
     const [loading, setLoading] = useState(true);
     const [refreshing, setRefreshing] = useState(false);
     const [error, setError] = useState('');
+    const [lidoRefreshFailed, setLidoRefreshFailed] = useState(false);
+    const [showOwnerHistory, setShowOwnerHistory] = useState(false);
+    const [lidoClock, setLidoClock] = useState(Date.now());
     const [activeTip, setActiveTip] = useState(null);
+    const requestSequence = useRef(new RequestSequence());
 
     const load = useCallback(async (quiet = false) => {
+        const requestId = requestSequence.current.next();
         if (quiet) setRefreshing(true);
         else setLoading(true);
         try {
-            const response = await api.get('/v1/admin/vps-health', { params: { hours } });
-            setData(response.data?.data ?? null);
+            const response = await withTimeout(api.get('/v1/admin/vps-health', { params: { hours } }), 8_000);
+            const accepted = requestSequence.current.accept(requestId, response, Date.now());
+            if (!accepted) return;
+            setData(accepted.data);
+            setLidoClock(accepted.receivedAtMs);
+            setLidoRefreshFailed(false);
             setError('');
         } catch (requestError) {
+            if (!requestSequence.current.isCurrent(requestId)) return;
+            setLidoRefreshFailed(true);
             setError(requestError?.response?.data?.message || 'Could not load VPS health samples.');
         } finally {
-            setLoading(false);
-            setRefreshing(false);
+            if (requestSequence.current.isCurrent(requestId)) {
+                setLoading(false);
+                setRefreshing(false);
+            }
         }
     }, [hours]);
 
@@ -335,6 +349,16 @@ export default function VpsHealthAdminPage() {
 
     const latest = data?.latest;
     const metrics = latest?.metrics ?? {};
+    const lido = currentLidoStatus(lidoRefreshFailed ? null : metrics.lido_status, lidoClock, data?.evaluated_at);
+    const lidoUnavailable = lido.availability !== 'available';
+    const lidoHistory = (data?.samples ?? []).filter((sample) => sample.metrics?.lido_status).slice(-12).reverse();
+    const displaySnapshot = lido.displaySnapshot;
+    const visibleSupervisors = (displaySnapshot?.supervisors ?? []).filter((supervisor) => showOwnerHistory || !['completed', 'deboarded'].includes(supervisor.lifecycle));
+    const lidoHistoryTable = <div className="table-responsive"><table className="table table-sm mb-0"><thead><tr><th>Snapshot history</th><th>Service</th><th>Reconciliation</th><th>Release identity</th><th>Supervisors · lifecycle</th></tr></thead>
+        <tbody>{lidoHistory.length ? lidoHistory.map((sample) => { const snapshot = sample.metrics.lido_status; const lifecycle = Object.entries(snapshot.lifecycle_counts ?? {}).map(([state, count]) => `${state} ${count}`).join(' · '); return <tr key={sample.sampled_at}><td>{formatTime(sample.sampled_at)}</td><td>{snapshot.availability === 'unavailable' ? 'Unavailable' : snapshot.service_state ?? 'Unknown'}</td><td>{snapshot.availability === 'unavailable' ? 'Unavailable' : snapshot.reconciliation_state ?? 'Unknown'}</td><td>{snapshot.release_identity_state ?? 'Unknown'}</td><td>{snapshot.supervisor_count ?? 'Unavailable'}{lifecycle ? ` · ${lifecycle}` : ''}</td></tr>; }) : <tr><td colSpan="5" className="text-muted">{data?.history_granularity === 'hour' ? 'This range uses disk-only hourly rollups; Orchestrator history is shown with minute samples.' : 'No retained Orchestrator snapshot history.'}</td></tr>}</tbody>
+    </table></div>;
+
+    useEffect(() => scheduleLidoExpiry(metrics.lido_status, () => setLidoClock(Date.now()), window, lidoClock), [metrics.lido_status, lidoClock]);
     const fpm = metrics.fpm ?? {};
     const nginx = metrics.nginx ?? {};
     const samples = useMemo(() => (data?.samples ?? []).map((sample) => {
@@ -418,6 +442,44 @@ export default function VpsHealthAdminPage() {
             </div>
 
             {error && <div className="alert alert-warning" role="alert">{error}</div>}
+            <section className="card mb-3" aria-labelledby="lido-orchestrator-heading">
+                <div className="card-header d-flex flex-wrap justify-content-between align-items-center gap-2">
+                    <div><h2 className="h5 mb-0" id="lido-orchestrator-heading">Lido Orchestrator</h2><small className="text-muted">Read-only supervisor and reconciliation evidence</small></div>
+                    <span className={`badge ${lidoUnavailable ? 'bg-secondary' : lido.serviceCycle === 'healthy' ? 'bg-success' : lido.serviceCycle === 'failed' || lido.serviceCycle === 'inactive' ? 'bg-danger' : 'bg-warning text-dark'}`}>
+                        {lidoUnavailable ? 'Unavailable' : `Service cycle: ${lido.serviceCycle}`}
+                    </span>
+                </div>
+                <div className="card-body">
+                    {lidoUnavailable ? <><p className="mb-3 text-muted">No current schema-v3 snapshot is available. Previous status is cleared on read failure or expiry.</p>{lidoHistoryTable}</> : <>
+                        <div className="row g-3 mb-3">
+                            <div className="col-6 col-lg-2"><strong>Observed</strong><div>{formatLidoAge(displaySnapshot?.observed_at)}</div></div>
+                            <div className="col-6 col-lg-2"><strong>Service</strong><div>{lido.service}{lido.serviceFresh ? '' : ' · stale'}</div><small className="text-muted">{formatLidoAge(displaySnapshot?.service?.observed_at)} · restarts {displaySnapshot?.service?.restart_count ?? 'Unknown'}</small></div>
+                            <div className="col-6 col-lg-2"><strong>Boot persistence</strong><div>{lido.boot}{lido.bootFresh ? '' : ' · stale'}</div><small className="text-muted">{formatLidoAge(displaySnapshot?.boot?.observed_at)}</small></div>
+                            <div className="col-6 col-lg-2"><strong>Reconciliation</strong><div>{lido.reconciliation}{lido.reconciliationFresh ? '' : ' · stale'}</div><small className="text-muted">{formatLidoAge(displaySnapshot?.reconciliation?.observed_at)} · cycle {displaySnapshot?.reconciliation?.cycle_count ?? 'Unknown'} · success {formatLidoAge(displaySnapshot?.reconciliation?.last_success_at)}</small></div>
+                            <div className="col-6 col-lg-2"><strong>Release identity</strong><div>{lido.releaseIdentity}</div><small className="text-muted">{displaySnapshot?.reconciliation?.version ?? 'SHA unavailable'}</small></div>
+                            <div className="col-6 col-lg-2"><strong>Worker liveness</strong><div>Unknown</div></div>
+                            <div className="col-12"><strong>Event integration</strong><div>{displaySnapshot?.event_integration ?? 'Unavailable'}</div><small className="text-muted">{displaySnapshot?.errors?.length ? `Observer errors: ${displaySnapshot.errors.join(', ')}` : 'No observer error codes'}</small></div>
+                        </div>
+                        <div className="form-check mb-2"><input className="form-check-input" type="checkbox" id="lido-owner-history" checked={showOwnerHistory} onChange={(event) => setShowOwnerHistory(event.target.checked)} /><label className="form-check-label" htmlFor="lido-owner-history">Include completed and deboarded supervisors</label></div>
+                        <div className="table-responsive mb-3"><table className="table table-sm align-middle mb-0">
+                            <thead><tr><th>Supervisor</th><th>Project</th><th>Lifecycle</th><th>Heartbeat age</th><th>Legacy inventory</th><th>Responsibilities</th><th>Pending</th><th>Process liveness</th></tr></thead>
+                            <tbody>{visibleSupervisors.length ? visibleSupervisors.map((supervisor) => {
+                                const claims = (supervisor.responsibilities ?? []).map((claim) => `${claim.kind === 'issue' ? `${claim.repository}#${claim.issue}` : `${claim.project}:${claim.work_id}`}${claim.conflict ? ' · CONFLICT' : ''}`);
+                                const pending = supervisor.task_evidence?.pending_counts;
+                                return <tr key={`${supervisor.supervisor_id}-${supervisor.generation}`}>
+                                    <td>{supervisor.supervisor_id} · gen {supervisor.generation ?? 'Unknown'}</td><td>{supervisor.project ?? 'Unknown'}</td><td>{supervisor.lifecycle}</td>
+                                    <td>{supervisor.heartbeat_age_seconds == null ? 'Unavailable' : `${supervisor.heartbeat_age_seconds}s`}</td>
+                                    <td>{supervisor.legacy_inventory === 'unmapped' || supervisor.legacy_inventory === 'unavailable' ? supervisor.legacy_inventory : supervisor.legacy_inventory === 'reviewed' || supervisor.legacy_inventory === 'declared' ? supervisor.legacy_inventory : 'Unknown'}</td>
+                                    <td>{claims.length ? claims.join(', ') : supervisor.legacy_inventory === 'reviewed' ? 'No declared responsibilities' : 'Unavailable or none declared'}</td>
+                                    <td>{pending ? `Ready ${pending.ready} · Approval ${pending.awaiting_approval} · Review ${pending.needs_review}` : 'Unavailable'}</td><td>Unknown</td>
+                                </tr>;
+                            }) : <tr><td colSpan="8" className="text-muted">No current supervisors. Inventory may be unavailable, empty, or contain only completed/deboarded history.</td></tr>}</tbody>
+                        </table></div>
+                        {lidoHistoryTable}
+                        <small className="text-muted d-block mt-2">Service-cycle health describes fresh unit and reconciliation evidence only. SQLite task records do not establish worker process liveness.</small>
+                    </>}
+                </div>
+            </section>
             {loading && !data ? <div className="text-muted py-4">Loading VPS health…</div> : (
                 <>
                     <div className={`card mb-3 border-${summaryBorder}`} style={{ backgroundColor: summaryTint }}>

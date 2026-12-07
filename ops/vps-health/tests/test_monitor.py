@@ -16,6 +16,203 @@ spec.loader.exec_module(monitor)
 
 
 class MonitorTests(unittest.TestCase):
+    def setUp(self):
+        monitor.LIDO_LAST_OBSERVED_AT = None
+
+    def _lido_snapshot(self, observed=1000):
+        return {"schema_version": 3, "observed_at": observed,
+            "service": {"state": "active", "observed_at": observed, "age_seconds": 0, "freshness": "fresh", "boot_enabled": True, "restart_count": 0},
+            "boot": {"state": "healthy", "observed_at": observed, "age_seconds": 0, "freshness": "fresh", "enabled": True},
+            "reconciliation": {"state": "healthy", "observed_at": observed, "age_seconds": 0, "freshness": "fresh", "last_success_at": observed, "cycle_count": 1, "version": "c8007328dd5429d2ee4a6d9fd667866baca5031c"},
+            "database": {"last_mutation_at": None, "last_mutation_age_seconds": None}, "pending_counts": {}, "supervisors": [], "event_integration": "not_implemented", "errors": []}
+
+    def test_fixed_schema3_reader_and_independent_liveness_contract(self):
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td) / "exchange"; directory.mkdir(mode=0o700)
+            path = directory / monitor.LIDO_STATUS_FILENAME
+            original_dir, original_file = monitor.LIDO_STATUS_DIRECTORY, monitor.LIDO_STATUS_FILENAME
+            try:
+                monitor.LIDO_STATUS_DIRECTORY = str(directory)
+                path.write_text(json.dumps(self._lido_snapshot()), encoding="utf-8")
+                os.chmod(path, 0o600)
+                result = monitor.lido_dashboard_status(1000)
+                self.assertEqual("available", result["availability"])
+                self.assertEqual("healthy", result["service_cycle_state"])
+                self.assertEqual("unknown", result["process_liveness"])
+                failed = self._lido_snapshot(); failed["reconciliation"]["state"] = "failed"; failed["reconciliation"]["last_success_at"] = None
+                monitor.LIDO_LAST_OBSERVED_AT = None
+                path.write_text(json.dumps(failed), encoding="utf-8"); os.chmod(path, 0o600)
+                self.assertEqual("failed", monitor.lido_dashboard_status(1000)["service_cycle_state"])
+                stale_service = self._lido_snapshot(); stale_service["service"].update(observed_at=879, age_seconds=121)
+                monitor.LIDO_LAST_OBSERVED_AT = None
+                path.write_text(json.dumps(stale_service), encoding="utf-8"); os.chmod(path, 0o600)
+                stale_result = monitor.lido_dashboard_status(1000)
+                self.assertEqual("unknown", stale_result["service_state"])
+                self.assertEqual("unknown", stale_result["service_cycle_state"])
+                failed_boot = self._lido_snapshot(); failed_boot["boot"]["state"] = "failed"
+                monitor.LIDO_LAST_OBSERVED_AT = None
+                path.write_text(json.dumps(failed_boot), encoding="utf-8"); os.chmod(path, 0o600)
+                boot_result = monitor.lido_dashboard_status(1000)
+                self.assertEqual("available", boot_result["availability"])
+                self.assertEqual("unknown", boot_result["boot_state"])
+                bad = self._lido_snapshot(); bad["private_path"] = "/secret"
+                path.write_text(json.dumps(bad), encoding="utf-8")
+                self.assertEqual("unavailable", monitor.read_lido_snapshot(1000)["availability"])
+                path.unlink(); path.symlink_to(Path(td) / "other")
+                self.assertEqual("unavailable", monitor.read_lido_snapshot(1000)["availability"])
+            finally:
+                monitor.LIDO_STATUS_DIRECTORY, monitor.LIDO_STATUS_FILENAME = original_dir, original_file
+
+    def test_reader_rejects_duplicate_fields_stale_and_future_snapshots(self):
+        with tempfile.TemporaryDirectory() as td:
+            directory = Path(td); path = directory / monitor.LIDO_STATUS_FILENAME
+            original = monitor.LIDO_STATUS_DIRECTORY
+            try:
+                monitor.LIDO_STATUS_DIRECTORY = td
+                valid = json.dumps(self._lido_snapshot())
+                path.write_text(valid.replace('"schema_version": 3', '"schema_version": 3, "schema_version": 3'))
+                os.chmod(path, 0o600)
+                self.assertEqual("unavailable", monitor.read_lido_snapshot(1000)["availability"])
+                for observed, now in ((879, 1000), (1001, 1000)):
+                    path.write_text(json.dumps(self._lido_snapshot(observed))); os.chmod(path, 0o600)
+                    self.assertEqual("unavailable", monitor.read_lido_snapshot(now)["availability"])
+            finally:
+                monitor.LIDO_STATUS_DIRECTORY = original
+
+    def test_fractional_source_times_use_truncated_age_and_independent_deadlines(self):
+        value = self._lido_snapshot(1000.75)
+        value['service'].update(observed_at=999.25, age_seconds=1)
+        value['reconciliation'].update(observed_at=600.25, age_seconds=400, last_success_at=600.0)
+        monitor.validate_lido_snapshot(value)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / monitor.LIDO_STATUS_FILENAME
+            original = monitor.LIDO_STATUS_DIRECTORY
+            try:
+                monitor.LIDO_STATUS_DIRECTORY = td
+                path.write_text(json.dumps(value)); os.chmod(path, 0o600)
+                result = monitor.lido_dashboard_status(1010.5)
+                self.assertEqual('available', result['availability'])
+                self.assertEqual('active', result['service_state'])
+                self.assertEqual('healthy', result['reconciliation_state'])
+                monitor.LIDO_LAST_OBSERVED_AT = None
+                expired = monitor.lido_dashboard_status(1051.0)
+                self.assertEqual('available', expired['availability'])
+                self.assertEqual('active', expired['service_state'])
+                self.assertEqual('unknown', expired['reconciliation_state'])
+            finally:
+                monitor.LIDO_STATUS_DIRECTORY = original
+
+    def test_reader_rejects_unhashable_enum_and_nonfinite_timestamp(self):
+        for mutation in (
+            lambda value: value.__setitem__('event_integration', []),
+            lambda value: value['service'].__setitem__('state', []),
+            lambda value: value['service'].__setitem__('observed_at', float('nan')),
+        ):
+            candidate = self._lido_snapshot()
+            mutation(candidate)
+            with self.assertRaises((monitor.LidoSnapshotError, TypeError, ValueError)):
+                monitor.validate_lido_snapshot(candidate)
+
+    def test_schema3_reader_fails_closed_on_nested_types_nonfinite_depth_and_size(self):
+        mutations = [
+            lambda value: value['service'].__setitem__('state', ['active']),
+            lambda value: value['reconciliation'].__setitem__('version', {'sha': 'private'}),
+            lambda value: value['supervisors'].append({'supervisor_id': 'safe', 'project': ['nested']}),
+            lambda value: value['pending_counts'].__setitem__('unsafe/path', 1),
+            lambda value: value['errors'].append('credential-secret'),
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / monitor.LIDO_STATUS_FILENAME
+            original = monitor.LIDO_STATUS_DIRECTORY
+            try:
+                monitor.LIDO_STATUS_DIRECTORY = td
+                for mutate in mutations:
+                    candidate = self._lido_snapshot(); mutate(candidate)
+                    path.write_text(json.dumps(candidate)); os.chmod(path, 0o600)
+                    self.assertEqual('unavailable', monitor.read_lido_snapshot(1000)['availability'])
+                for payload in ('{"schema_version":3,"x":NaN}', '{"schema_version":3,"x":Infinity}',
+                                '{"schema_version":3,"x":' + '[' * 33 + '0' + ']' * 33 + '}',
+                                '{"schema_version":3,"x":"' + ('x' * monitor.LIDO_STATUS_MAX_BYTES) + '"}'):
+                    path.write_text(payload); os.chmod(path, 0o600)
+                    self.assertEqual('unavailable', monitor.read_lido_snapshot(1000)['availability'])
+            finally:
+                monitor.LIDO_STATUS_DIRECTORY = original
+
+    def test_reader_does_not_block_if_regular_snapshot_is_swapped_to_fifo_before_open(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / monitor.LIDO_STATUS_FILENAME
+            path.write_text(json.dumps(self._lido_snapshot())); os.chmod(path, 0o600)
+            original_dir, real_open = monitor.LIDO_STATUS_DIRECTORY, os.open
+            swapped = False
+            def racing_open(name, flags, *args, **kwargs):
+                nonlocal swapped
+                if name == monitor.LIDO_STATUS_FILENAME and not swapped:
+                    path.unlink(); os.mkfifo(path, 0o600); swapped = True
+                return real_open(name, flags, *args, **kwargs)
+            try:
+                monitor.LIDO_STATUS_DIRECTORY = td
+                with patch.object(monitor.os, 'open', side_effect=racing_open):
+                    self.assertEqual('unavailable', monitor.read_lido_snapshot(1000)['availability'])
+                self.assertTrue(swapped)
+            finally:
+                monitor.LIDO_STATUS_DIRECTORY = original_dir
+
+    def test_freshness_matches_snapshot_anchored_integer_and_unrounded_boundaries(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / monitor.LIDO_STATUS_FILENAME
+            original = monitor.LIDO_STATUS_DIRECTORY
+            try:
+                monitor.LIDO_STATUS_DIRECTORY = td
+                candidate = self._lido_snapshot(1000.8)
+                for section in ('service', 'boot', 'reconciliation'):
+                    candidate[section]['observed_at'] = 880.9
+                    candidate[section]['age_seconds'] = 119
+                candidate['reconciliation']['last_success_at'] = 880.9
+                path.write_text(json.dumps(candidate)); os.chmod(path, 0o600)
+                result = monitor.lido_dashboard_status(1000.9)
+                self.assertEqual('available', result['availability'])
+                self.assertEqual('healthy', result['service_cycle_state'])
+                monitor.LIDO_LAST_OBSERVED_AT = None
+                expired_source = monitor.lido_dashboard_status(1001.0)
+                self.assertEqual('available', expired_source['availability'])
+                self.assertEqual('unknown', expired_source['service_state'])
+            finally:
+                monitor.LIDO_STATUS_DIRECTORY = original
+
+    def test_replayed_snapshot_is_unavailable_after_a_newer_observation_was_accepted(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / monitor.LIDO_STATUS_FILENAME
+            original = monitor.LIDO_STATUS_DIRECTORY
+            try:
+                monitor.LIDO_STATUS_DIRECTORY = td
+                path.write_text(json.dumps(self._lido_snapshot(1000))); os.chmod(path, 0o600)
+                self.assertEqual('available', monitor.lido_dashboard_status(1000)['availability'])
+                path.write_text(json.dumps(self._lido_snapshot(1000))); os.chmod(path, 0o600)
+                self.assertEqual('unavailable', monitor.lido_dashboard_status(1001)['availability'])
+                path.write_text(json.dumps(self._lido_snapshot(1002))); os.chmod(path, 0o600)
+                self.assertEqual('available', monitor.lido_dashboard_status(1002)['availability'])
+            finally:
+                monitor.LIDO_STATUS_DIRECTORY = original
+
+    def test_reader_rejects_unsafe_modes_multiple_links_and_symlinked_directory(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); directory = root / "exchange"; directory.mkdir(mode=0o700)
+            path = directory / monitor.LIDO_STATUS_FILENAME
+            original = monitor.LIDO_STATUS_DIRECTORY
+            try:
+                monitor.LIDO_STATUS_DIRECTORY = str(directory)
+                path.write_text(json.dumps(self._lido_snapshot())); os.chmod(path, 0o620)
+                self.assertEqual("unavailable", monitor.read_lido_snapshot(1000)["availability"])
+                os.chmod(path, 0o600)
+                extra_link = root / "linked-copy"; os.link(path, extra_link)
+                self.assertEqual("unavailable", monitor.read_lido_snapshot(1000)["availability"])
+                extra_link.unlink()
+                link_dir = root / "directory-link"; link_dir.symlink_to(directory, target_is_directory=True)
+                monitor.LIDO_STATUS_DIRECTORY = str(link_dir)
+                self.assertEqual("unavailable", monitor.read_lido_snapshot(1000)["availability"])
+            finally:
+                monitor.LIDO_STATUS_DIRECTORY = original
+
     def test_disk_io_rate_requires_two_monotonic_counter_samples(self):
         self.assertEqual(monitor.disk_io_rate(None, None, 60), {
             "status": "unavailable", "read_bytes_per_second": None, "write_bytes_per_second": None,
@@ -202,6 +399,7 @@ class MonitorTests(unittest.TestCase):
                  patch.object(monitor, "diagnose", return_value={}), patch.object(monitor, "save_diagnostic", return_value="snapshot"), \
                  patch.object(monitor, "notify", return_value={"success": False}) as notify, \
                  patch.object(monitor, "record_sample", return_value=True), patch.object(monitor, "heartbeat"), \
+                 patch.object(monitor, "lido_dashboard_status", return_value=monitor._lido_unavailable()), \
                  contextlib.redirect_stdout(io.StringIO()):
                 monitor.check(directory)
                 first = monitor.read_state(directory)
@@ -216,6 +414,7 @@ class MonitorTests(unittest.TestCase):
                  patch.object(monitor, "criticals", return_value=([], {})), \
                  patch.object(monitor, "notify", return_value={"success": False}) as recover, \
                  patch.object(monitor, "record_sample", return_value=True), patch.object(monitor, "heartbeat"), \
+                 patch.object(monitor, "lido_dashboard_status", return_value=monitor._lido_unavailable()), \
                  contextlib.redirect_stdout(io.StringIO()):
                 monitor.check(directory)
             self.assertEqual(recover.call_count, 1)
