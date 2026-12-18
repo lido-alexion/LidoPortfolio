@@ -14,4 +14,13 @@ describe('admin sidebar navigation', () => {
         expect(canAccessNavItem(item, createNavAccessContext({ is_admin: true }))).toBe(true);
         expect(canAccessNavItem(item, createNavAccessContext({ is_admin: false }))).toBe(false);
     });
+
+    it('shows private ChatGPT schedules only to the configured owner admin', () => {
+        const item = buildAdminSidebarCatalog(NAVIGATION_CATALOG).find((entry) => entry.id === 'chatgpt-supervisor');
+        expect(item).toBeDefined();
+        expect(item.route).toBe('/settings/chatgpt-supervisor');
+        expect(canAccessNavItem(item, createNavAccessContext({ is_admin: true, chatgpt_supervisor_owner: true }))).toBe(true);
+        expect(canAccessNavItem(item, createNavAccessContext({ is_admin: true }))).toBe(false);
+        expect(canAccessNavItem(item, createNavAccessContext({ is_admin: false, chatgpt_supervisor_owner: true }))).toBe(false);
+    });
 });

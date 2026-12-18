@@ -17,6 +17,8 @@ User-facing, task-oriented workflows are documented separately in the [StoX User
 
 ## 3. Document Map
 
+Private browser operations: [ChatGPT Conversation Supervisor](./chatgpt-supervisor.md).
+
 1. [Product Overview](./product-overview.md) - system model, lifecycle, domains, invariants.
 2. [Frontend And Navigation](./frontend-and-navigation.md) - shell, routing, responsive/page contracts.
 3. [Portfolio, Cash, And Accounting](./portfolio-cash-accounting.md) - ledger, cash, ownership, capital.

@@ -158,6 +158,8 @@ class AuthController extends Controller
         $payload['default_portfolio_id'] = $this->portfolios->defaultForUser($user)?->id;
         $payload['totp_enabled'] = $user->totpIsActive();
         $payload['automated_execution_entitled'] = $user->automatedExecutionEntitled();
+        $payload['chatgpt_supervisor_owner'] = (bool) $user->is_admin
+            && (int) $user->id === (int) config('chatgpt_supervisor.owner_id');
 
         return $payload;
     }

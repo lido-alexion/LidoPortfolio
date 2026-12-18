@@ -1,0 +1,38 @@
+{
+  "openapi": "3.0.3",
+  "info": { "title": "StoX private ChatGPT supervisor", "version": "1.0.0", "description": "Owner-scoped legacy /api routes. Browser routes require the configured Admin's stateful Sanctum session and CSRF. A private companion token authorizes only the guard route." },
+  "servers": [{ "url": "/api" }],
+  "components": {
+    "securitySchemes": {
+      "AdminSession": { "type": "apiKey", "in": "cookie", "name": "stox_admin_session" },
+      "ControlToken": { "type": "apiKey", "in": "header", "name": "X-Chatgpt-Control" },
+      "CompanionToken": { "type": "apiKey", "in": "header", "name": "X-Stox-Companion-Token" }
+    },
+    "schemas": {
+      "ScheduleInput": { "type": "object", "required": ["name", "chat_url", "message", "interval_seconds"], "properties": {
+        "name": { "type": "string", "maxLength": 100 },
+        "chat_url": { "type": "string", "pattern": "^https://chatgpt\\.com/c/[A-Za-z0-9-]{8,80}$" },
+        "message": { "type": "string", "maxLength": 10000 },
+        "interval_seconds": { "type": "integer", "minimum": 600, "maximum": 604800 }
+      } }
+    }
+  },
+  "paths": {
+    "/admin/chatgpt-supervisor": { "get": { "summary": "Owner schedules, browser status and recent run history", "security": [{ "AdminSession": [] }], "responses": { "200": { "description": "Owner-scoped state" }, "403": { "description": "Wrong account or token" } } } },
+    "/admin/chatgpt-supervisor/schedules": { "post": { "summary": "Create a disabled schedule", "security": [{ "AdminSession": [] }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ScheduleInput" } } } }, "responses": { "201": { "description": "Disabled schedule" }, "422": { "description": "Invalid schedule" } } } },
+    "/admin/chatgpt-supervisor/schedules/{id}": {
+      "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }],
+      "put": { "summary": "Edit and disable a schedule", "security": [{ "AdminSession": [] }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "$ref": "#/components/schemas/ScheduleInput" } } } }, "responses": { "200": { "description": "Updated schedule" }, "404": { "description": "Foreign or missing schedule" } } },
+      "delete": { "summary": "Delete a schedule and its history after uncertainty is resolved", "security": [{ "AdminSession": [] }], "responses": { "200": { "description": "Deleted" }, "409": { "description": "Uncertain run" } } }
+    },
+    "/admin/chatgpt-supervisor/schedules/{id}/{action}": { "post": { "summary": "Start, stop or queue one manual run", "security": [{ "AdminSession": [] }], "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }, { "name": "action", "in": "path", "required": true, "schema": { "type": "string", "enum": ["start", "stop", "run"] } }], "responses": { "200": { "description": "Updated schedule" }, "409": { "description": "Manual control or uncertain run" } } } },
+    "/admin/chatgpt-supervisor/schedules/{id}/reconcile": { "post": { "summary": "Owner confirms an uncertain run after inspection", "security": [{ "AdminSession": [] }], "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }], "requestBody": { "required": true, "content": { "application/json": { "schema": { "type": "object", "required": ["outcome"], "properties": { "outcome": { "type": "string", "enum": ["sent", "not_sent"] } } } } } }, "responses": { "200": { "description": "Reconciled" }, "409": { "description": "Still active or no uncertain run" } } } },
+    "/admin/chatgpt-supervisor/stop-all": { "post": { "summary": "Disable all schedules and clear queued manual runs", "security": [{ "AdminSession": [] }], "responses": { "200": { "description": "Stopped" } } } },
+    "/admin/chatgpt-supervisor/control/open": { "post": { "summary": "Pause sends and issue an expiring control token", "security": [{ "AdminSession": [] }], "responses": { "200": { "description": "Display-once control token" } } } },
+    "/admin/chatgpt-supervisor/control/close": { "post": { "summary": "Close manual control", "security": [{ "AdminSession": [], "ControlToken": [] }], "responses": { "200": { "description": "Closed" } } } },
+    "/admin/chatgpt-supervisor/control/frame": { "post": { "summary": "Private browser JPEG frame and allowlisted popup origins", "security": [{ "AdminSession": [], "ControlToken": [] }], "responses": { "200": { "description": "Uncached base64 JPEG frame" } } } },
+    "/admin/chatgpt-supervisor/control/input": { "post": { "summary": "Bounded click, text, safe key, scroll, popup selection or owner-owned conversation navigation", "security": [{ "AdminSession": [], "ControlToken": [] }], "responses": { "200": { "description": "Input accepted" }, "422": { "description": "Invalid input" } } } },
+    "/admin/chatgpt-supervisor/control/reset": { "post": { "summary": "Delete dedicated browser profile after explicit confirmation", "security": [{ "AdminSession": [], "ControlToken": [] }], "responses": { "200": { "description": "Profile reset" } } } },
+    "/internal/chatgpt/runs/{id}/guard": { "get": { "summary": "Final send authorization for private companion", "security": [{ "CompanionToken": [] }], "parameters": [{ "name": "id", "in": "path", "required": true, "schema": { "type": "integer" } }], "responses": { "200": { "description": "Allowed boolean" }, "403": { "description": "Invalid service token" } } } }
+  }
+}
