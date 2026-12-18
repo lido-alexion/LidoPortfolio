@@ -2,6 +2,8 @@
 
 Base URL: `/api`
 
+**Private ChatGPT schedules:** `GET /admin/chatgpt-supervisor`, `POST /admin/chatgpt-supervisor/schedules`, `PUT|DELETE /admin/chatgpt-supervisor/schedules/{id}`, `POST /admin/chatgpt-supervisor/schedules/{id}/{start|stop|run}`, `POST /admin/chatgpt-supervisor/schedules/{id}/reconcile`, `POST /admin/chatgpt-supervisor/stop-all`, and `POST /admin/chatgpt-supervisor/control/{open|close|frame|input|reset}` require the configured owner admin's stateful browser session and CSRF protection. Control calls except `open` require an expiring `X-Chatgpt-Control` token. The internal `GET /internal/chatgpt/runs/{id}/guard` requires the private companion service token and is never a user API. Full contract: [`openapi/chatgpt-supervisor.json`](openapi/chatgpt-supervisor.json); operations: [`docs/current/chatgpt-supervisor.md`](../docs/current/chatgpt-supervisor.md).
+
 **`/api/v1` machine-readable contract (V4-FEAT-025):** [`openapi/v1.json`](openapi/v1.json) (OpenAPI 3.0.3). Regenerated with `php artisan openapi:v1`. A copy is also at [`public/docs/openapi-v1.json`](public/docs/openapi-v1.json). This file remains the human notes for legacy `/api` (non-v1) routes.
 
 **TOS list pagination (V4-FEAT-028):** `GET /api/v1/securities`, `/price-bars`, `/recommendations`, `/orders`, `/transactions`, `/notifications`, `/reviews` accept `page` (default 1) and `pageSize` (alias `per_page`). Response `meta` includes `{page, pageSize, total, lastPage}`. Max page size 200 (price-bars 500). Candidates, evaluations, positions, and pending-execution are not paginated.

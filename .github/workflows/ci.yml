@@ -166,6 +166,11 @@ jobs:
           cache-dependency-path: app/package-lock.json
       - name: Run canonical frontend verification
         run: ../scripts/verify-ci.sh --frontend
+      - name: Test private browser companion contracts
+        run: |
+          npm ci --prefix ../chatgpt-supervisor --ignore-scripts --registry=https://registry.npmjs.org
+          npm test --prefix ../chatgpt-supervisor
+          node --check ../chatgpt-supervisor/server.mjs
       - name: Upload Playwright failure evidence
         if: failure()
         uses: actions/upload-artifact@v4
@@ -336,6 +341,14 @@ jobs:
           install -D -m 0755 ../deploy/scripts/stoxla-ml-acceptance-worker-preflight.sh \
             ./deploy/scripts/stoxla-ml-acceptance-worker-preflight.sh
 
+      - name: Stage private ChatGPT browser companion
+        run: |
+          mkdir -p deploy/chatgpt-supervisor
+          cp ../chatgpt-supervisor/{package.json,package-lock.json,safety.mjs,server.mjs,start.sh,setup-private-config.sh} deploy/chatgpt-supervisor/
+          cp -a ../deploy/systemd/stoxla-chatgpt-supervisor.service deploy/systemd/
+          cd deploy/chatgpt-supervisor
+          npm ci --omit=dev --ignore-scripts --registry=https://registry.npmjs.org
+
       - name: Create release archive
         run: |
           tar \
@@ -361,6 +374,11 @@ jobs:
               "deploy/python/fundamentals-requirements.txt": ("deploy/python/fundamentals-requirements.txt", False),
               "deploy/python/ml-requirements.txt": ("deploy/python/ml-requirements.txt", False),
               "deploy/scripts/stoxla-run-fundamentals-bootstrap.sh": ("deploy/scripts/stoxla-run-fundamentals-bootstrap.sh", True),
+              "deploy/chatgpt-supervisor/server.mjs": ("../chatgpt-supervisor/server.mjs", False),
+              "deploy/chatgpt-supervisor/start.sh": ("../chatgpt-supervisor/start.sh", True),
+              "deploy/chatgpt-supervisor/setup-private-config.sh": ("../chatgpt-supervisor/setup-private-config.sh", True),
+              "deploy/chatgpt-supervisor/node_modules/playwright-core/package.json": ("deploy/chatgpt-supervisor/node_modules/playwright-core/package.json", False),
+              "deploy/systemd/stoxla-chatgpt-supervisor.service": ("../deploy/systemd/stoxla-chatgpt-supervisor.service", False),
           }
 
           with tarfile.open(archive_path, "r:gz") as archive:

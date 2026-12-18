@@ -20,6 +20,7 @@ use App\Http\Controllers\Api\GoogleIdentityController;
 use App\Http\Controllers\Api\BuildInfoController;
 use App\Http\Controllers\Api\BulkTransactionImportController;
 use App\Http\Controllers\Api\CalendarEventController;
+use App\Http\Controllers\Api\ChatgptSupervisorController;
 use App\Http\Controllers\Api\CashController;
 use App\Http\Controllers\Api\ContextualNoteController;
 use App\Http\Controllers\Api\CorporateActionController;
@@ -146,6 +147,7 @@ Route::post('/reset-password/accept', [PasswordResetAcceptController::class, 'ac
 // opt into an explicit unauthenticated status through their selector header.
 Route::get('/auth/me', [AuthController::class, 'me']);
 Route::get('/build-info', [BuildInfoController::class, 'show']);
+Route::get('/internal/chatgpt/runs/{id}/guard', [ChatgptSupervisorController::class, 'guard'])->whereNumber('id')->middleware('throttle:120,1')->withoutMiddleware(\App\Http\Middleware\ResolveActivePortfolio::class);
 Route::post('/help-feedback', [HelpFeedbackController::class, 'store'])
     ->middleware(['auth:sanctum', EnsureAuthSessionRole::class])->withoutMiddleware(\App\Http\Middleware\ResolveActivePortfolio::class);
 Route::post('/telemetry/otlp/v1/traces', [\App\Http\Controllers\Api\LidoTelemetryController::class, 'relayTraces'])
@@ -466,6 +468,20 @@ Route::middleware(['auth:sanctum', EnsureAuthSessionRole::class, 'active.portfol
     Route::post('/settings/test-telegram', [SettingsController::class, 'testTelegram']);
 
     Route::middleware('admin')->group(function () {
+        Route::prefix('/admin/chatgpt-supervisor')->middleware('throttle:120,1')->group(function () {
+            Route::get('/', [ChatgptSupervisorController::class, 'index']);
+            Route::post('/schedules', [ChatgptSupervisorController::class, 'store']);
+            Route::put('/schedules/{id}', [ChatgptSupervisorController::class, 'update'])->whereNumber('id');
+            Route::delete('/schedules/{id}', [ChatgptSupervisorController::class, 'destroy'])->whereNumber('id');
+            Route::post('/schedules/{id}/{action}', [ChatgptSupervisorController::class, 'action'])->whereNumber('id')->whereIn('action', ['start', 'stop', 'run']);
+            Route::post('/schedules/{id}/reconcile', [ChatgptSupervisorController::class, 'reconcile'])->whereNumber('id');
+            Route::post('/stop-all', [ChatgptSupervisorController::class, 'stopAll']);
+            Route::post('/control/open', [ChatgptSupervisorController::class, 'openControl']);
+            Route::post('/control/close', [ChatgptSupervisorController::class, 'closeControl']);
+            Route::post('/control/frame', [ChatgptSupervisorController::class, 'frame']);
+            Route::post('/control/input', [ChatgptSupervisorController::class, 'input']);
+            Route::post('/control/reset', [ChatgptSupervisorController::class, 'reset']);
+        });
         Route::get('/admin/identity-conflict-quarantines', [\App\Http\Controllers\Api\IdentityConflictQuarantineController::class, 'index']);
         Route::post('/admin/identity-conflict-quarantines/{quarantine}/legacy-evidence', [\App\Http\Controllers\Api\IdentityConflictQuarantineController::class, 'attachLegacyEvidence'])->whereNumber('quarantine')->middleware('throttle:10,1');
         Route::post('/admin/identity-conflict-quarantines/{quarantine}/resolve', [\App\Http\Controllers\Api\IdentityConflictQuarantineController::class, 'resolve'])->whereNumber('quarantine');

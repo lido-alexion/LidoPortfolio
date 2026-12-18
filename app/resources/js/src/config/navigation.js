@@ -694,6 +694,13 @@ export const NAVIGATION_CATALOG = [
 
     // ── Administration pages ────────────────────────────────
     {
+        id: 'chatgpt-supervisor', title: 'ChatGPT schedules', icon: 'MessageSquare',
+        route: ROUTES.SETTINGS_CHATGPT_SUPERVISOR, group: 'group-administration',
+        order: 62, parent: 'group-administration', children: null, badge: null,
+        showInSidebar: true, favouriteEligible: false, kind: 'page', permission: 'chatgpt-supervisor-owner',
+        match: (p) => pathStartsWith(p, ROUTES.SETTINGS_CHATGPT_SUPERVISOR),
+    },
+    {
         id: 'vps-health',
         title: 'VPS Health',
         icon: 'Activity',

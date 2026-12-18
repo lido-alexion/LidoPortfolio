@@ -6,6 +6,7 @@
 /**
  * @typedef {object} NavAccessContext
  * @property {boolean} [isAdmin]
+ * @property {boolean} [chatgptSupervisorOwner]
  * @property {string[]} [permissions]
  * @property {string|number|null} [workspaceId] Future: active workspace / portfolio scope
  * @property {string|null} [moduleFilter] Future: limit to a dynamic module id
@@ -18,6 +19,7 @@
 export function createNavAccessContext(user = null) {
     return {
         isAdmin: Boolean(user?.is_admin),
+        chatgptSupervisorOwner: Boolean(user?.chatgpt_supervisor_owner),
         permissions: Array.isArray(user?.permissions) ? user.permissions.slice() : [],
         workspaceId: user?.active_portfolio_id ?? null,
         moduleFilter: null,
@@ -44,6 +46,9 @@ export function canAccessNavItem(item, ctx = {}) {
 
     if (required === 'admin') {
         return Boolean(ctx.isAdmin);
+    }
+    if (required === 'chatgpt-supervisor-owner') {
+        return Boolean(ctx.isAdmin && ctx.chatgptSupervisorOwner);
     }
 
     const needed = Array.isArray(required) ? required : [required];
