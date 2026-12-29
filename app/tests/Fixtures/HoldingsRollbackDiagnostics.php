@@ -42,7 +42,7 @@ final class HoldingsRollbackDiagnostics
     public function failure(\Throwable $error): void
     {
         if ($this->stage !== null) {
-            $this->publish($error instanceof \PHPUnit\Framework\SkippedTestError ? 'skipped'
+            $this->publish($error instanceof \PHPUnit\Framework\SkippedTest ? 'skipped'
                 : ($error instanceof \PHPUnit\Framework\AssertionFailedError ? 'assertion-failed' : 'exception'));
             $this->stage = null;
         }

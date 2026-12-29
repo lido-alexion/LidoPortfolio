@@ -34,7 +34,7 @@ final class HoldingsRecalculationAtomicityTest extends TestCase
 
     protected function setUp(): void
     {
-        $this->diagnostics = new HoldingsRollbackDiagnostics($this->data()[0] ?? null);
+        $this->diagnostics = new HoldingsRollbackDiagnostics($this->providedData()[0] ?? null);
         $this->diagnostics->stage('guards');
         try {
             if (getenv('GITHUB_ACTIONS') !== 'true') {

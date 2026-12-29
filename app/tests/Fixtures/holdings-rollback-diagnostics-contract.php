@@ -52,7 +52,7 @@ function checkHoldingsRollbackDiagnostics(callable $check): void
         $errors = [[new RuntimeException($secret), 'exception']];
         if (class_exists(\PHPUnit\Framework\AssertionFailedError::class)) {
             $errors[] = [new \PHPUnit\Framework\AssertionFailedError($secret), 'assertion-failed'];
-            $errors[] = [new \PHPUnit\Framework\SkippedTestError($secret), 'skipped'];
+            $errors[] = [new \PHPUnit\Framework\SkippedWithMessageException($secret), 'skipped'];
         }
         foreach ($errors as [$original, $result]) {
             foreach (RollbackDiagnostics::STAGES as $failedStage) {
