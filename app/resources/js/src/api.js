@@ -149,9 +149,10 @@ api.interceptors.request.use((config) => {
         url: config.url,
     });
 
-    // Only our bounded automatic reporter opts out. Ordinary requests, even to
-    // diagnostic endpoints, retain business/security admission tracking.
-    if (!config.optionalFailureReport) config._finishOperationWork = trackOperationWork();
+    // Earlier reads may finish independently of Sell. New reads are paused above;
+    // their late failures cannot initiate GET recovery while Sell is open. Keep
+    // writes tracked so an ambiguous financial operation cannot be submitted twice.
+    if (!config.optionalFailureReport && (config.method || 'get').toLowerCase() !== 'get') config._finishOperationWork = trackOperationWork();
     return config;
 });
 

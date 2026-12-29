@@ -1,4 +1,5 @@
-// Outstanding business/security requests which must settle before a sale opens.
+// Outstanding writes/session transitions which must settle before a sale opens.
+// Ordinary earlier GETs may finish independently; Sell prevents new reads.
 // Optional diagnostics are observed separately and never gate business work.
 // Their callers must defer new application diagnostic dispatch while Sell is open.
 // These counters describe client waits, never proof that server work stopped.

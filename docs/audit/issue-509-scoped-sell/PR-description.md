@@ -6,7 +6,10 @@ snapshot; refresh serves a session-free shell and requires explicit verification
 Save/Retry retain the exact pending payload and idempotency key, and execution
 venue confirmation is required before submission. Fees remain server-authoritative.
 
-Admission, shared polling and diagnostics honor the Sell boundary. Optional reports
+Admission, shared polling and diagnostics honor the Sell boundary. Earlier ordinary
+GETs may finish independently; writes/session transitions retain admission guards.
+The request subscription lives below Holdings table cells, preserving open AI
+insights, prompt recovery, focus and position menus across request activity. Optional reports
 remain bounded and fail open; reports deferred during Sell resume after Finish.
 The legacy cookie/CSRF-protected `/api/auth/sell-resume` endpoint preserves session
 revocation, identity, role and rate-limit checks. Ordinary non-application-data
@@ -18,6 +21,11 @@ correction: 250 ms between lock-wait observations, retaining both-worker content
 deadlines and every financial assertion. No financial writer or migration changed.
 
 ## Validation
+
+Subsequent hosted frontend failures and the local correction are recorded in
+[the CI regression handoff](ci-regression-handoff.md), including current evidence,
+remaining host browser commands and sandbox limitations. The supplied results
+below predate that regression follow-up.
 
 - Supplied rev10 host runs: Chromium **24 passed**; Vitest **778 passed / 112 files**.
 - Supplied disposable MariaDB: **73 tests / 679 assertions**, no skips; real-cookie

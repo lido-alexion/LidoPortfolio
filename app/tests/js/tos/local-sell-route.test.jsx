@@ -22,7 +22,7 @@ vi.mock('../../../resources/js/src/components/DataTable', () => ({
     DataTableView: ({ controller, loading }) => controller.storageKey !== 'holdings' ? null : <section>{loading ? 'Holdings loading' : controller.data.map((row) => <div key={row.id}><span>{row.stock.symbol}</span>{controller.columns.at(-1).cell({ row: { original: row } })}</div>)}</section>,
 }));
 vi.mock('../../../resources/js/src/components/AnalyseStockButton', () => ({ default: () => null }));
-vi.mock('../../../resources/js/src/components/ComboButton', () => ({ default: ({ label, onPrimaryClick, disabled }) => <button disabled={disabled} onClick={onPrimaryClick}>{label}</button> }));
+vi.mock('../../../resources/js/src/components/ComboButton', () => ({ default: ({ label, onPrimaryClick, disabled, primaryDisabled }) => <button disabled={disabled || primaryDisabled} onClick={onPrimaryClick}>{label}</button> }));
 const user = { id: 7, default_portfolio_id: 1 };
 const portfolios = [{ id: 1, name: 'Main', is_default: true }, { id: 2, name: 'Research' }];
 const holding = { id: 11, stock_id: 42, stock: { id: 42, symbol: 'AAA', name: 'Alpha', exchange: 'BSE', is_dual_listed: false }, owner_key: 'strategy:9', strategy_id: 9, quantity: 4, stoploss_summary: { latest_close: 14 } };
@@ -318,7 +318,7 @@ it('keeps Sell disabled until earlier business responses settle', async () => {
     } finally { finish(); }
 });
 
-it('blocks retry admission and history re-entry until a real delayed business request settles', async () => {
+it('blocks retry admission and history re-entry until a real delayed business write settles', async () => {
     const { default: realApi } = await vi.importActual('../../../resources/js/src/api');
     api.post.mockRejectedValueOnce(new Error('response lost')).mockResolvedValueOnce({ data: { data: { id: 51, fees: '1.25' } } });
     mount(); await openSale();
@@ -329,7 +329,7 @@ it('blocks retry admission and history re-entry until a real delayed business re
     fireEvent.click(screen.getByRole('button', { name: 'Cancel sell' }));
     fireEvent.click(screen.getByRole('button', { name: 'Finish and open Transactions' }));
     let finish;
-    const pendingRead = realApi.get('/holdings', { adapter: config => new Promise(resolve => {
+    const pendingRead = realApi.post('/transactions', {}, { adapter: config => new Promise(resolve => {
         finish = () => resolve({ config, data: { data: [] }, headers: {}, status: 200 });
     }) });
     await waitFor(() => expect(finish).toBeDefined());

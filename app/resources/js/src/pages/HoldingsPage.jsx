@@ -116,7 +116,15 @@ function InvestedTransactionsIcon() {
     );
 }
 
-function buildHoldingsColumns(complex, handleSell, handleCorporateAction, handleAdopt, protectionCtx, sellBusy) {
+// Keep request subscriptions below the table cell boundary. Rebuilding column
+// render functions remounts every cell, including an open AI insight or menu.
+function HoldingsSellButton(props) {
+    const busy = useSyncExternalStore(subscribeOperationWork, outstandingOperationWork) > 0;
+    return <ComboButton {...props} primaryDisabled={busy}
+        title={busy ? 'Waiting for account changes to settle' : undefined} />;
+}
+
+function buildHoldingsColumns(complex, handleSell, handleCorporateAction, handleAdopt, protectionCtx) {
     return [
         {
             id: 'stock',
@@ -456,10 +464,8 @@ function buildHoldingsColumns(complex, handleSell, handleCorporateAction, handle
             cell: ({ row }) => {
                 const belowTrailingStop = isBelowTrailingStop(row.original.summary);
                 return (
-                    <ComboButton
+                    <HoldingsSellButton
                         label="Sell"
-                        disabled={sellBusy}
-                        title={sellBusy ? 'Waiting for account requests to settle' : undefined}
                         variant={belowTrailingStop ? 'danger' : 'outline-danger'}
                         onPrimaryClick={() => handleSell(row.original)}
                         menuItems={[
@@ -582,7 +588,6 @@ function LiveHoldingsPage() {
         setAdoptHolding(null); setAdoptDialogSession(null); setAdoptStrategies([]); setAdoptStrategyId(''); setAdoptBusy(false); setAdoptError('');
     }, []);
 
-    const sellBusy = useSyncExternalStore(subscribeOperationWork, outstandingOperationWork) > 0;
     const handleSell = useCallback((holding) => {
         if (!currentScope() || loading || outstandingOperationWork() > 0) return;
         const prefill = buildSellPrefillFromHolding(holding);
@@ -788,12 +793,12 @@ function LiveHoldingsPage() {
     }), [executionMode, protectionByHoldingId, openProtectionPrompt, holdings]);
 
     const complexColumns = useMemo(
-        () => buildHoldingsColumns(true, handleSell, handleCorporateAction, handleAdopt, protectionCtx, sellBusy),
-        [handleSell, handleCorporateAction, handleAdopt, protectionCtx, sellBusy],
+        () => buildHoldingsColumns(true, handleSell, handleCorporateAction, handleAdopt, protectionCtx),
+        [handleSell, handleCorporateAction, handleAdopt, protectionCtx],
     );
     const simpleColumns = useMemo(
-        () => buildHoldingsColumns(false, handleSell, handleCorporateAction, handleAdopt, protectionCtx, sellBusy),
-        [handleSell, handleCorporateAction, handleAdopt, protectionCtx, sellBusy],
+        () => buildHoldingsColumns(false, handleSell, handleCorporateAction, handleAdopt, protectionCtx),
+        [handleSell, handleCorporateAction, handleAdopt, protectionCtx],
     );
 
     const sharedTableProps = useMemo(() => ({

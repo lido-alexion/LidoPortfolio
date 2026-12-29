@@ -113,7 +113,7 @@ it.each(['/ops/api-failures', '/ops/browser-errors', '/logs/frontend', '/telemet
 });
 
 it.each([500, null])('defers a late earlier GET failure (%s) through Sell and delivers it after Finish', async status => {
-    const { pauseForLocalSell, createLocalSellDraft } = await import('../../../resources/js/src/utils/localSellActivity');
+    const { pauseForLocalSell, createLocalSellDraft, discardLocalSellDraft } = await import('../../../resources/js/src/utils/localSellActivity');
     const { outstandingOperationWork } = await import('../../../resources/js/src/utils/operationRequests');
     setAuthSessionUserId(7);
     const originalAdapter = api.defaults.adapter;
@@ -126,8 +126,9 @@ it.each([500, null])('defers a late earlier GET failure (%s) through Sell and de
     }) });
     const rejected = expect(read).rejects.toMatchObject({ message: 'delayed failure' });
     await vi.waitFor(() => expect(fail).toBeTypeOf('function'));
-    expect(createLocalSellDraft({}, 7, 1)).toBeNull();
-    const release = pauseForLocalSell('history-entry');
+    const id = createLocalSellDraft({}, 7, 1);
+    expect(id).toBeTruthy();
+    const release = pauseForLocalSell(id);
     try {
         fail(); await rejected;
         expect(outstandingOperationWork()).toBe(0);
@@ -137,7 +138,7 @@ it.each([500, null])('defers a late earlier GET failure (%s) through Sell and de
         expect(reports.mock.calls[0][0].url).toBe('/ops/api-failures');
         expect(JSON.parse(reports.mock.calls[0][0].data)).toMatchObject({ endpoint: '/api/holdings', status });
         await vi.waitFor(() => expect(outstandingOperationWork()).toBe(0));
-    } finally { release(); api.defaults.adapter = originalAdapter; }
+    } finally { release(); discardLocalSellDraft(id); api.defaults.adapter = originalAdapter; }
 });
 
 it('pauses a deferred Axios batch again on history entry and never sends it under a different identity', async () => {

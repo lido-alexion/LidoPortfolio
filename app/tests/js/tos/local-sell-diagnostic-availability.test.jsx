@@ -89,3 +89,34 @@ it('bounds fetch diagnostics even when abort is ignored and tolerates a late rej
         expect(fetch).toHaveBeenCalledTimes(1);
     } finally { discardLocalSellDraft(id); }
 });
+
+it.each([200, 401, 419, 404, 500])('admits Sell during an earlier GET and prevents late %s from starting background recovery', async status => {
+    setAuthSessionUserId(7);
+    const previous = api.defaults.adapter;
+    const dispatched = [];
+    let settle;
+    api.defaults.adapter = config => {
+        dispatched.push(config.url);
+        if (config.url !== '/holdings') return Promise.resolve({ config, status: 202, data: {}, headers: {} });
+        return new Promise((resolve, reject) => { settle = () => {
+            const response = { config, status, data: {}, headers: {} };
+            if (status === 200) resolve(response);
+            else reject(new axios.AxiosError('late read', undefined, config, null, response));
+        }; });
+    };
+    const ensure = vi.spyOn(csrf, 'ensureCsrfCookie');
+    let id;
+    try {
+        const read = api.get('/holdings', { skipErrorToast: true }).catch(error => error);
+        await vi.waitFor(() => expect(settle).toBeTypeOf('function'));
+        id = createLocalSellDraft({ stock: { id: 42 }, quantity: 4 }, 7, 1);
+        expect(id).toBeTruthy();
+        await expect(api.get('/settings')).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+        settle(); await read;
+        expect(ensure).not.toHaveBeenCalled();
+        expect(dispatched).toEqual(['/holdings']);
+        discardLocalSellDraft(id);
+        await vi.waitFor(() => expect(dispatched).toHaveLength(status === 200 ? 1 : 2));
+        if (status !== 200) expect(dispatched[1]).toBe('/ops/api-failures');
+    } finally { discardLocalSellDraft(id); api.defaults.adapter = previous; }
+});

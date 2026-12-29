@@ -1,5 +1,8 @@
 # Issue 509 — current local review handoff
 
+For the subsequent hosted frontend regression investigation and local fix, see
+[the CI regression handoff](ci-regression-handoff.md).
+
 Prepared 2026-12-29 on `codex/sell-readonly-scoped-20261229` for one local PR
 candidate. Nothing was published. This record supersedes the historical revision
 handoffs, including their pending trace decision, concurrent-edit warnings and
@@ -21,7 +24,7 @@ submitted, unconfirmed retry after explicit session verification.
 Sell navigation and its GETs must cause no application database writes. Its public
 HTML shell runs before session middleware, including the asset-failure response;
 sealed failure diagnostics wait for explicit verification. Client admission waits
-for outstanding business/security requests, pauses new reads and application
+for outstanding writes/session transitions (earlier ordinary GETs may finish), pauses new reads and application
 report dispatch, and preserves explicit emergency controls. Optional diagnostics
 are bounded and fail open, preserving the frozen OPS-002 availability contract.
 

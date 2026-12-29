@@ -267,7 +267,7 @@ for (const width of [390, 1440]) {
 }
 
 for (const width of [390, 1440]) {
-    test(`retry and browser Back wait for earlier business reads (${width}px)`, async ({ page }) => {
+    test(`retry and browser Back remain available during earlier reads (${width}px)`, async ({ page }) => {
         const posts = await fixture(page, width, 'BSE', true);
         const requests = await openSale(page); await confirmVenue(page, 'BSE');
         await page.getByLabel('Notes', { exact: true }).fill('Exact delayed-admission retry');
@@ -288,10 +288,12 @@ for (const width of [390, 1440]) {
         try {
             await page.getByRole('button', { name: 'Finish and open Transactions', exact: true }).click();
             await expect.poll(() => readStarted).toBe(true);
-            await expect(page.getByRole('button', { name: 'Resume exact sale retry', exact: true })).toBeDisabled();
+            await expect(page.getByRole('button', { name: 'Resume exact sale retry', exact: true })).toBeEnabled();
+            const beforeBack = [...requests];
             await page.goBack();
-            await expect(page.getByRole('region', { name: 'Preparing sale' })).toBeVisible();
-            await expect(page.getByRole('button', { name: 'Retry same transaction', exact: true })).toHaveCount(0);
+            await expect(page.getByRole('button', { name: 'Retry same transaction', exact: true })).toBeEnabled();
+            await expect(page.getByLabel('Notes', { exact: true })).toHaveValue('Exact delayed-admission retry');
+            expect(requests).toEqual(beforeBack);
             expect(posts).toHaveLength(1);
         } finally { release(); }
         await expect(page.getByRole('button', { name: 'Retry same transaction', exact: true })).toBeEnabled();
@@ -417,5 +419,34 @@ for (const width of [390, 1440]) {
         expect(reports[0].postDataJSON()).toMatchObject({ method: 'get', status: 500 });
         expect(reports[0].postDataJSON().endpoint).toMatch(/^\/api\/transactions/);
         expect(posts).toEqual([]);
+    });
+}
+
+for (const width of [390, 1440]) {
+    test(`Sell opens prefilled while an earlier notification read remains pending (${width}px)`, async ({ page }) => {
+        const posts = await fixture(page, width, 'BSE');
+        let release, started = false;
+        const delayed = new Promise(resolve => { release = resolve; });
+        await page.route('**/api/notification-center?*', async route => {
+            started = true;
+            await delayed;
+            await route.fulfill({ json: { data: [], meta: { unread_count: 0, active_critical_count: 0 } } });
+        });
+        try {
+            const requests = await openSale(page);
+            expect(started).toBe(true);
+            await expect(page.getByLabel('Quantity', { exact: true })).toHaveValue('4');
+            await expect(page.getByLabel('Price', { exact: true })).toHaveValue('125');
+            await confirmVenue(page, 'BSE');
+            await page.clock.fastForward(180000);
+            expect(requests).toEqual([]);
+            expect(posts).toEqual([]);
+            const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/notification-center');
+            release();
+            expect(await (await response).finished()).toBeNull();
+            await expect(page.getByLabel('Stock', { exact: true })).toHaveValue('TCS — Tata Consultancy Services');
+            expect(requests).toEqual([]);
+            expect(posts).toEqual([]);
+        } finally { release(); }
     });
 }
