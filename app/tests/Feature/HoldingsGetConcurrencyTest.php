@@ -16,9 +16,11 @@ use App\Services\TransactionRealizationService;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Http;
 use Symfony\Component\Process\Process;
+use Tests\Fixtures\HoldingsGetDiagnostics;
 use Tests\TestCase;
 
 require_once __DIR__.'/../Fixtures/holdings-get-ci-guard.php';
+require_once __DIR__.'/../Fixtures/HoldingsGetDiagnostics.php';
 
 /**
  * Hosted-only regression candidate: expected RED on unfixed source.
@@ -33,17 +35,34 @@ class HoldingsGetConcurrencyTest extends TestCase
     private ?string $directory = null;
     private bool $connectionVerified = false;
 
+    private ?HoldingsGetDiagnostics $diagnostics = null;
+
     protected function setUp(): void
+    {
+        $this->diagnostics = new HoldingsGetDiagnostics(str_contains($this->name(), 'sell_navigation') ? 'mixed-get' : 'holdings-get');
+        try {
+            $this->diagnostics->stage('host-guard');
+            $this->setUpHosted();
+        } catch (\Throwable $error) {
+            $this->diagnostics->failure($error);
+            throw $error;
+        }
+    }
+
+    private function setUpHosted(): void
     {
         if (getenv('GITHUB_ACTIONS') !== 'true') {
             $this->markTestSkipped('Requires the existing disposable GitHub-hosted MySQL backend; never run on the production host.');
         }
         assertHoldingsGetHostedEnvironment();
+        $this->diagnostics->stage('bootstrap');
         parent::setUp();
+        $this->diagnostics->stage('connection-guard');
         assertHoldingsGetConnectionConfiguration(config('database.connections.'.config('database.default')));
         $this->connectionVerified = true;
         Http::preventStrayRequests();
         config(['api_failure_reporting.enabled' => false]);
+        $this->diagnostics->stage('schema-preflight');
         self::assertSame(0, DB::transactionLevel(), 'Committed fixtures required; do not add RefreshDatabase/DatabaseTransactions.');
         self::assertStringStartsWith('8.4.', (string) DB::selectOne('SELECT VERSION() AS version')->version);
         self::assertSame(1, (int) DB::selectOne('SELECT @@foreign_key_checks AS enabled')->enabled);
@@ -59,6 +78,7 @@ class HoldingsGetConcurrencyTest extends TestCase
 
     protected function tearDown(): void
     {
+        $this->diagnostics?->stage('cleanup');
         try {
             foreach ($this->processes as $process) {
                 if ($process->isRunning()) {
@@ -89,8 +109,16 @@ class HoldingsGetConcurrencyTest extends TestCase
                 }
                 rmdir($this->directory);
             }
+        } catch (\Throwable $error) {
+            $this->diagnostics?->failure($error);
+            throw $error;
         } finally {
-            parent::tearDown();
+            try {
+                parent::tearDown();
+            } catch (\Throwable $error) {
+                $this->diagnostics?->failure($error);
+                throw $error;
+            }
         }
     }
 
@@ -106,6 +134,20 @@ class HoldingsGetConcurrencyTest extends TestCase
 
     private function assertConcurrentGets(array $uris): void
     {
+        try {
+            $this->runConcurrentGets($uris);
+            $this->diagnostics->stage('complete');
+            $this->diagnostics->publish('passed');
+        } catch (\Throwable $error) {
+            $this->recordWorkerCategories();
+            $this->diagnostics->failure($error);
+            throw $error; // Preserve the exact canonical PHPUnit failure.
+        }
+    }
+
+    private function runConcurrentGets(array $uris): void
+    {
+        $this->diagnostics->stage('fixtures');
         [$user, $profile, $foreign, $closed, $open, $prefill, $a, $b] = $this->fixtures();
         $profileIds = [$profile->id, $foreign->id];
         $ledgerBefore = $this->ledgerSnapshot($profileIds);
@@ -116,11 +158,15 @@ class HoldingsGetConcurrencyTest extends TestCase
         // First prove both real routes work serially with these credentials/data.
         // Exact economic expectations below prevent blessing a corrupt serial oracle.
         $this->withHeaders(['Authorization' => 'Bearer '.$token, 'X-Profile-Id' => (string) $profile->id]);
+        $this->diagnostics->stage('serial-transactions');
         $this->getJson('/api/transactions?scope=open&per_page=500')->assertOk();
+        $this->diagnostics->stage('serial-holdings');
         $this->getJson('/api/holdings')->assertOk();
+        $this->diagnostics->stage('serial-invariant');
         self::assertSame($expectedHoldings, $this->holdingsSnapshot([$profile->id]));
         self::assertSame($ledgerBefore, $this->ledgerSnapshot($profileIds));
 
+        $this->diagnostics->stage('gate-setup');
         $this->directory = sys_get_temp_dir().'/stox_holdings_get_'.bin2hex(random_bytes(12));
         self::assertTrue(mkdir($this->directory, 0700));
         config(['database.connections.holdings_get_gate' => config('database.connections.mysql')]);
@@ -145,6 +191,7 @@ class HoldingsGetConcurrencyTest extends TestCase
                 $this->processes[] = $process;
                 $process->start();
             }
+            $this->diagnostics->stage('workers-ready');
             $this->await(function () use (&$workerIds): bool {
                 foreach ([0, 1] as $worker) {
                     $file = $this->directory.'/ready-'.$worker;
@@ -157,28 +204,40 @@ class HoldingsGetConcurrencyTest extends TestCase
             }, 'Both HTTP workers must bootstrap and report their actual connections.');
             self::assertCount(2, array_unique($workerIds));
             self::assertNotContains($gateId, $workerIds);
+            $this->diagnostics->stage('barrier');
             touch($this->directory.'/start');
             $this->await(function () use ($workerIds, $gateId, $profile, &$phases): bool {
                 $phases = $this->blockedPhases($workerIds, $gateId, (int) $profile->id);
+                $this->diagnostics->waits($phases);
                 return count($phases) === 2;
             }, 'Exact barrier not observed: both workers must wait on this profile at INSERT or profile admission. This is a fixture limitation, not a reproduced race.');
+            $this->diagnostics->publish(count(array_unique($phases)) !== 1 ? 'mixed'
+                : (reset($phases) === 'holding-insert' ? 'qualified-insert' : 'qualified-admission'));
             self::assertCount(1, array_unique($phases), 'Mixed barriers are not an accepted schedule.');
         } finally {
             $gate->rollBack(); // Only releases the external row lock; no data mutated.
         }
 
+        $this->diagnostics->stage('worker-result');
         $responses = [];
         foreach ($this->processes as $worker => $process) {
             $process->wait();
+            $this->recordWorkerCategories();
             self::assertTrue($process->isSuccessful(), 'Synthetic worker failed before completion; no HTTP success is inferred.');
             $responses[$worker] = json_decode(trim($process->getOutput()), true, flags: JSON_THROW_ON_ERROR);
             self::assertSame($workerIds[$worker], $responses[$worker]['connection'], 'No connection switch/reconnect allowed.');
         }
 
+        $this->diagnostics->publish(HoldingsGetDiagnostics::race($phases, $responses));
+
         // Assert persistence before status, so a 500 cannot hide financial drift.
+        $this->diagnostics->stage('ledger-invariant');
         self::assertSame($ledgerBefore, $this->ledgerSnapshot($profileIds), 'GET must not change ledger, fees, realized fields or cash.');
+        $this->diagnostics->stage('foreign-invariant');
         self::assertSame($foreignBefore, $this->foreignHoldingsSnapshot((int) $foreign->id), 'Foreign profile rows, including identity/timestamps, isolated.');
+        $this->diagnostics->stage('holdings-invariant');
         self::assertSame($expectedHoldings, $this->holdingsSnapshot([$profile->id]), 'Owner values/targets equal serial result.');
+        $this->diagnostics->stage('response-invariant');
         foreach ($responses as $worker => $response) {
             self::assertSame(200, $response['status'], 'Both GETs must succeed; observed gate phases: '.implode(',', $phases));
             $rows = $response['data'];
@@ -191,6 +250,7 @@ class HoldingsGetConcurrencyTest extends TestCase
             }
             self::assertSame([$open->id], array_values(array_unique(array_map('intval', array_column($rows, 'stock_id')))));
         }
+        $this->diagnostics->stage('repeat-invariant');
         // A further GET must not compound or repair drift left by the concurrent pair.
         $this->getJson('/api/holdings')->assertOk();
         self::assertSame($expectedHoldings, $this->holdingsSnapshot([$profile->id]));
@@ -228,11 +288,38 @@ class HoldingsGetConcurrencyTest extends TestCase
                 return;
             }
             foreach ($this->processes as $process) {
-                self::assertTrue($process->isRunning(), $failure.' Worker exited before barrier.');
+                $running = $process->isRunning();
+                if (! $running) {
+                    $this->recordWorkerCategories();
+                    $this->diagnostics->publish('early-exit');
+                }
+                self::assertTrue($running, $failure.' Worker exited before barrier.');
             }
             usleep(10_000); // Poll proven state; elapsed time is never success.
         } while (microtime(true) < $deadline);
+        $this->diagnostics->publish('timeout');
         self::fail($failure);
+    }
+
+    /** Decode privately; only allowlisted categories cross the summary boundary. */
+    private function recordWorkerCategories(): void
+    {
+        foreach ($this->processes as $slot => $process) {
+            try {
+                if ($process->isRunning()) {
+                    $this->diagnostics->worker($slot, 'pending', 'none', 'unknown');
+                    continue;
+                }
+                $row = json_decode(trim($process->getOutput()), true);
+                $row = is_array($row) ? $row : [];
+                $this->diagnostics->worker($slot,
+                    ! $process->isSuccessful() ? 'process-failed' : ($row['status'] ?? 'invalid-output'),
+                    $row['exception'] ?? 'other', $row['phase'] ?? 'unknown');
+            } catch (\Throwable) {
+                // Diagnostic collection must never replace a process/test failure.
+                $this->diagnostics->worker($slot, 'process-failed', 'other', 'unknown');
+            }
+        }
     }
 
     private function fixtures(): array
