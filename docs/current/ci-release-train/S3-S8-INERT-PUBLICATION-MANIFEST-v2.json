@@ -1,0 +1,147 @@
+{
+  "schema_version": 2,
+  "title": "StoX #482 S3/S4/S6/S7/S8 portable inert source and test package",
+  "disposition": "candidate_for_supervisor_staging_only",
+  "accepted_base": {
+    "commit": "8be4839a9bda5e9c56ee12fa240c7c7a512e4f8c",
+    "resolution": "local_git_object_only",
+    "network_fetch": false,
+    "workflow_or_protection_changes": false
+  },
+  "frozen_s1_s2_source": {
+    "classification": "frozen_local_review_manifest_source_reference_not_publication_evidence",
+    "path": "docs/current/ci-release-train/S1-S2-PUBLICATION-MANIFEST.json",
+    "sha256": "236bf57a70f464c76402526f8c07edbfe38c4172f092893a6a68434dff7285f1",
+    "base_commit": "06c29ecbd837f0d4d4ad853c319bb26ed0ecf6ad",
+    "candidate_commit": "78f194b555000ed7f70f1afda3d157c58a24145c",
+    "public_candidate_context": "https://github.com/lido-alexion/LidoPortfolio/commit/78f194b555000ed7f70f1afda3d157c58a24145c",
+    "public_source_file_available": false,
+    "verification": "source file SHA256 independently recomputed in the original owned workspace; base and candidate objects and ancestry verified in local git"
+  },
+  "publication_boundary": {
+    "proposed_publish_paths": [
+      "scripts/ci_batch_policy.py",
+      "scripts/test_ci_batch_policy.py",
+      "scripts/ci482_s4_workflow_contract.py",
+      "scripts/test_ci482_s4_workflow_contract.py",
+      "scripts/test_ci482_s7_s5_preflight.py",
+      "scripts/ci482_artifact_reconcile.py",
+      "scripts/test_ci482_artifact_reconcile.py",
+      "scripts/ci482_receipt_acceptance.py",
+      "scripts/test_ci482_receipt_acceptance.py",
+      "scripts/ci_batch_metrics.py",
+      "scripts/test_ci_batch_metrics.py",
+      "docs/current/ci-release-train/S7-S8-MEASUREMENT-CONTRACT.md",
+      "docs/current/ci-release-train/S3-S8-INERT-PUBLICATION-PACKAGE-v2.md",
+      "scripts/verify_ci482_inert_publication.py",
+      "scripts/test_ci482_inert_publication.py",
+      "docs/current/ci-release-train/S3-S8-INERT-PUBLICATION-MANIFEST-v2.json"
+    ],
+    "candidate_only_paths": [
+      "scripts/ci482_coordinator_integration.py",
+      "scripts/test_ci482_coordinator_integration.py",
+      "scripts/fixtures/ci482-coordinator/history-cases.json",
+      "docs/current/ci-release-train/S3-S5-S6-COORDINATOR-INTEGRATION.md",
+      "docs/current/ci-release-train/S3-S5-S6-COORDINATOR-INTEGRATION-MANIFEST.json",
+      "scripts/ci482_s7_s8_log_baseline.py",
+      "scripts/test_ci482_s7_s8_log_baseline.py",
+      "scripts/validate_ci482_s7_s8_publication.py",
+      "scripts/test_ci482_s7_s8_publication.py",
+      "docs/current/ci-release-train/S7-S8-BASELINE-EVIDENCE-v1.json",
+      "docs/current/ci-release-train/S7-S8-PR492-LOG-BASELINE-v1.json",
+      "docs/current/ci-release-train/S7-S8-READINESS-ADDITIONS-MANIFEST-v1.json",
+      "docs/current/ci-release-train/S7-S8-STAGED-PUBLICATION-MANIFEST-v1.json",
+      "scripts/verify_ci482_offline_publication.py",
+      "scripts/test_ci482_offline_publication.py",
+      "scripts/validate_ci482_publication.py",
+      "docs/current/ci-release-train/S3-S8-OFFLINE-PUBLICATION-MANIFEST-v1.json",
+      "docs/current/ci-release-train/S3-S8-OFFLINE-PUBLICATION-REVIEW-v1.md",
+      "scripts/test_ci482_verification_snapshot.py",
+      "scripts/verify_ci482_current_master.py",
+      "docs/current/ci-release-train/S3-S5-S6-VERIFICATION-SNAPSHOT-SUCCESSOR.md",
+      "docs/current/ci-release-train/S3-S5-S6-VERIFICATION-SNAPSHOT-SUCCESSOR-MANIFEST-v1.json",
+      "docs/current/ci-release-train/S3-S8-SOURCE-MANIFEST-EVIDENCE-v1.md"
+    ]
+  },
+  "overlay_paths": [
+    "scripts/ci_batch_policy.py",
+    "scripts/test_ci_batch_policy.py",
+    "scripts/ci482_s4_workflow_contract.py",
+    "scripts/test_ci482_s4_workflow_contract.py",
+    "scripts/test_ci482_s7_s5_preflight.py",
+    "scripts/ci482_artifact_reconcile.py",
+    "scripts/test_ci482_artifact_reconcile.py",
+    "scripts/ci482_receipt_acceptance.py",
+    "scripts/test_ci482_receipt_acceptance.py",
+    "scripts/ci_batch_metrics.py",
+    "scripts/test_ci_batch_metrics.py",
+    "docs/current/ci-release-train/S7-S8-MEASUREMENT-CONTRACT.md",
+    "docs/current/ci-release-train/S3-S8-INERT-PUBLICATION-PACKAGE-v2.md",
+    "scripts/verify_ci482_inert_publication.py",
+    "scripts/test_ci482_inert_publication.py",
+    "docs/current/ci-release-train/S3-S8-INERT-PUBLICATION-MANIFEST-v2.json"
+  ],
+  "dependency_manifest": {
+    "runtime": "Python 3 standard library only",
+    "base_dependencies": [
+      "scripts/run-ci-phpunit-partitioned.py at the accepted base; used only to generate synthetic receipt fixtures through its serializer"
+    ],
+    "fixture_dependencies": [
+      "inline or TemporaryDirectory-only synthetic values in the included tests"
+    ],
+    "external_services": [],
+    "private_host_paths": false
+  },
+  "clean_archive_verification": {
+    "command": "python3 scripts/verify_ci482_inert_publication.py",
+    "method": "git archive of accepted_base plus exactly overlay_paths in a disposable workspace-local directory",
+    "archive_overlay_equals_proposed_publish_paths": true,
+    "candidate_only_paths_copied": false,
+    "tests": [
+      "python3 scripts/test_ci482_inert_publication.py",
+      "python3 scripts/test_ci_batch_policy.py",
+      "python3 scripts/test_ci482_s4_workflow_contract.py",
+      "python3 scripts/test_ci482_s7_s5_preflight.py",
+      "python3 scripts/test_ci482_artifact_reconcile.py",
+      "python3 scripts/test_ci482_receipt_acceptance.py",
+      "python3 scripts/test_ci_batch_metrics.py"
+    ]
+  },
+  "unchanged_references": {
+    "s1_s2_manifest": "docs/current/ci-release-train/S1-S2-PUBLICATION-MANIFEST.json",
+    "pr492_head": "https://github.com/lido-alexion/LidoPortfolio/commit/f90912fa671522f9ea5694651fef8b531203fc1d",
+    "pr492_merge": "https://github.com/lido-alexion/LidoPortfolio/commit/38a3d3c0f159b19ac8b6bfc98f49e4e2fe13b32a",
+    "acceptance_issue_comments": [
+      {
+        "comment_id": "7400053289",
+        "type": "issue_comment",
+        "url": "https://github.com/lido-alexion/LidoPortfolio/issues/482#issuecomment-7400053289"
+      },
+      {
+        "comment_id": "7402339666",
+        "type": "issue_comment",
+        "url": "https://github.com/lido-alexion/LidoPortfolio/issues/482#issuecomment-7402339666"
+      }
+    ],
+    "acceptance_reported_master_run": {
+      "run_id": "47258859853",
+      "type": "github_actions_run",
+      "url": "https://github.com/lido-alexion/LidoPortfolio/actions/runs/47258859853",
+      "independently_retrieved_by_worker": false
+    },
+    "workflows": ".github/workflows/**",
+    "branch_protection": "required contexts and rules"
+  },
+  "blocked_acceptance": [
+    "The S1/S2 source is referenced by immutable commit and SHA256 but is intentionally not copied into this self-contained package; the frozen source is a local review manifest with mixed candidate, validation, and owner-review dispositions, not published acceptance evidence.",
+    "No adopted, supported #5 coordinator identity, artifact, ancestry, lease, or checkpoint API is claimed by this package.",
+    "No supervisor-reported PR492 timing baseline is used as package test input; S7/S8 examples are synthetic and arithmetic only.",
+    "The canonical hosted workflow does not execute the seven package Python tests; hosted execution requires a separately reviewed check, while this inert package verifies them only in its clean archive.",
+    "Canonical hosted checks, external independent review, publication staging, and any workflow/protection adoption remain separate gates."
+  ],
+  "non_claims": [
+    "No workflow activation, branch-protection change, hosted acceptance, provider call, production state change, or deployment.",
+    "No real Coordinator persistence, source-history authority, artifact authority, or checkpoint acceptance.",
+    "No provider-authenticated measurement, causality, throughput gain, or savings claim."
+  ]
+}

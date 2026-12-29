@@ -64,6 +64,48 @@ class WorkflowGraphTests(unittest.TestCase):
         self.assertIn("${{ github.run_id }}-${{ github.run_attempt }}", upload["with"]["path"])
         self.assertEqual(upload["with"]["retention-days"], "14")
 
+    def test_ci482_python_suite_uses_existing_backend_scope_and_exact_candidate(self):
+        backend = JOBS["backend"]
+        baseline_fetch = [step for step in backend["steps"]
+                          if "git fetch --no-tags --depth=1 origin 8be4839a9bda5e9c56ee12fa240c7c7a512e4f8c" in step.get("run", "")]
+        self.assertEqual(len(baseline_fetch), 1)
+        coverage_steps = [step for step in backend["steps"]
+                          if "ci482_hosted_python_coverage.py" in step.get("run", "")]
+        self.assertEqual(len(coverage_steps), 1)
+        coverage = coverage_steps[0]
+        self.assertEqual(coverage["env"]["EXPECTED_SHA"], "${{ github.sha }}")
+        self.assertIn("$EXPECTED_SHA", coverage["run"])
+        self.assertEqual(coverage["if"], "always()")
+        step_names = [step.get("name", "") for step in backend["steps"]]
+        self.assertLess(step_names.index(baseline_fetch[0]["name"]),
+                        step_names.index(coverage["name"]))
+        self.assertLess(step_names.index("Bind PHPUnit evidence to pre-upload backend status"),
+                        step_names.index(coverage["name"]))
+        self.assertLess(step_names.index(coverage["name"]),
+                        step_names.index("Upload attempt-bound PHPUnit inventory and result evidence"))
+        self.assertIn("github.ref == 'refs/heads/master'", backend["if"])
+        self.assertIn("github.event.pull_request.draft == false", backend["if"])
+        self.assertIn("backend", JOBS["package"]["needs"])
+        readiness = JOBS["readiness"]
+        self.assertIn("backend", readiness["needs"])
+        readiness_gate = "\n".join(step.get("run", "") for step in readiness["steps"])
+        self.assertIn("ci_release_contract.py readiness", readiness_gate)
+
+    def test_ci482_hosted_runner_has_fixed_suite_and_fails_on_skips(self):
+        runner = (ROOT / "scripts/ci482_hosted_python_coverage.py").read_text()
+        expected = (
+            "test_ci482_inert_publication", "test_ci_batch_policy",
+            "test_ci482_s4_workflow_contract", "test_ci482_s7_s5_preflight",
+            "test_ci482_artifact_reconcile", "test_ci482_receipt_acceptance",
+            "test_ci_batch_metrics", "test_ci482_hosted_python_coverage",
+        )
+        for module in expected:
+            self.assertIn(f'"{module}"', runner)
+        self.assertIn('"git", "rev-parse", "HEAD"', runner)
+        self.assertIn('if observed.stdout.strip() != expected_sha:', runner)
+        self.assertIn('if not result.wasSuccessful() or skipped:', runner)
+        self.assertNotIn("continue-on-error", runner)
+
     def test_pr_independent_inventory_is_collected_and_uploaded_for_same_attempt(self):
         backend = JOBS["backend"]
         collector = next(step for step in backend["steps"] if "ci482_independent_inventory.py" in step.get("run", ""))
