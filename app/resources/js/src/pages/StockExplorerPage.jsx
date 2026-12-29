@@ -26,11 +26,14 @@ import { showToast } from '../toast';
 const ANALYSIS_PERIODS = [1, 3, 6, 12];
 const DEFAULT_BENCHMARK = 'NIFTY50';
 
-function resolveStockFromSearchRows(rows, symbol) {
+function resolveStockFromSearchRows(rows, symbol, exchange) {
     const needle = String(symbol || '').toUpperCase();
     const exact = (rows || []).filter((row) => String(row.symbol || '').toUpperCase() === needle);
     if (exact.length === 0) {
         return null;
+    }
+    if (exchange) {
+        return exact.find((row) => row.exchange === exchange) || null;
     }
     return exact.find((row) => row.exchange === 'NSE') || exact[0];
 }
@@ -323,11 +326,21 @@ export default function StockExplorerPage() {
     const analyzedKeyRef = useRef('');
     const inFlightKeyRef = useRef('');
     const resolveRequestIdRef = useRef(0);
+    const analysisRequestIdRef = useRef(0);
+    const symbolInputRef = useRef({ value: '', revision: 0 });
+
+    const updateSymbolInput = useCallback((value) => {
+        symbolInputRef.current = { value, revision: symbolInputRef.current.revision + 1 };
+        setSymbol(value);
+    }, []);
 
     const urlSymbol = (searchParams.get('symbol') || '').trim().toUpperCase();
     const urlBenchmark = (searchParams.get('benchmark') || '').trim().toUpperCase();
+    const exchangeParam = (searchParams.get('exchange') || '').trim().toUpperCase();
+    const urlExchange = ['NSE', 'BSE'].includes(exchangeParam) ? exchangeParam : '';
+    const effectiveBenchmark = urlBenchmark || primarySymbol || DEFAULT_BENCHMARK;
 
-    const syncExplorerParams = useCallback((nextSymbol, nextBenchmark, { replace = true } = {}) => {
+    const syncExplorerParams = useCallback((nextSymbol, nextBenchmark, { replace = true, exchange = '' } = {}) => {
         const sym = String(nextSymbol || '').trim().toUpperCase();
         const bench = String(nextBenchmark || '').trim().toUpperCase();
         const next = new URLSearchParams();
@@ -336,6 +349,9 @@ export default function StockExplorerPage() {
         }
         if (bench) {
             next.set('benchmark', bench);
+        }
+        if (sym && ['NSE', 'BSE'].includes(exchange)) {
+            next.set('exchange', exchange);
         }
         const current = searchParams.toString();
         const upcoming = next.toString();
@@ -384,15 +400,17 @@ export default function StockExplorerPage() {
         return groups;
     }, [benchmarkOptions]);
 
-    const runAnalysisFor = useCallback(async (targetSymbol, exchange, benchmarkSymbol) => {
+    const runAnalysisFor = useCallback(async (targetSymbol, exchange, benchmarkSymbol, key) => {
         const sym = String(targetSymbol || '').trim().toUpperCase();
-        const bench = String(benchmarkSymbol || '').trim().toUpperCase() || primarySymbol || DEFAULT_BENCHMARK;
+        const bench = String(benchmarkSymbol || '').trim().toUpperCase() || DEFAULT_BENCHMARK;
         if (!sym) {
             showToast('Select or enter a stock symbol', 'danger');
             return;
         }
 
-        const key = `${sym}|${bench}`;
+        const requestId = ++analysisRequestIdRef.current;
+        const isCurrent = () => requestId === analysisRequestIdRef.current;
+        inFlightKeyRef.current = key;
         setLastRequestedSymbol(sym);
         setLoading(true);
         setResult(null);
@@ -406,9 +424,11 @@ export default function StockExplorerPage() {
                 benchmark_symbol: bench,
                 periods: ANALYSIS_PERIODS,
             }, { skipErrorToast: true });
+            if (!isCurrent()) return;
             analyzedKeyRef.current = key;
             setResult(res.data.data);
         } catch (err) {
+            if (!isCurrent()) return;
             analyzedKeyRef.current = '';
             const allErrors = err?.response?.data?.errors;
             const firstError = Array.isArray(allErrors)
@@ -427,41 +447,77 @@ export default function StockExplorerPage() {
                 });
             }
         } finally {
-            setLoading(false);
+            if (isCurrent()) {
+                setLoading(false);
+                inFlightKeyRef.current = '';
+            }
         }
-    }, [primarySymbol]);
+    }, []);
 
     const runAnalysis = async (e) => {
         e.preventDefault();
-        const targetSymbol = selectedStock?.symbol || symbol.trim();
+        const targetSymbol = String(selectedStock?.symbol || symbol).trim().toUpperCase();
+        const targetBenchmark = String(benchmark || '').trim().toUpperCase();
+        const targetExchange = selectedStock?.exchange || (targetSymbol === urlSymbol ? urlExchange : '');
+        const key = `${targetSymbol}|${targetBenchmark}|${targetExchange}`;
         if (!targetSymbol) {
             showToast('Select or enter a stock symbol', 'danger');
             return;
         }
-        syncExplorerParams(targetSymbol, benchmark);
-        await runAnalysisFor(targetSymbol, selectedStock?.exchange, benchmark);
+        // Keep repeat submits within the active lookup/analysis.
+        if (inFlightKeyRef.current === key) {
+            return;
+        }
+        // An explicit submit may refresh a previously successful analysis,
+        // including when adding the default benchmark to a deep-link URL.
+        analyzedKeyRef.current = '';
+        syncExplorerParams(targetSymbol, benchmark, { exchange: targetExchange });
+        // Changed query inputs are analyzed by the deep-link effect. Only
+        // submit directly when those inputs are unchanged (an explicit retry).
+        // Otherwise one form submission starts two identical analyses.
+        if (urlSymbol === targetSymbol && urlBenchmark === targetBenchmark && urlExchange === targetExchange) {
+            await runAnalysisFor(targetSymbol, targetExchange, benchmark, key);
+        }
     };
 
-    // Keep form fields + auto-run in sync with deep-link query params.
+    // Catalog updates must not erase a typed, not-yet-submitted symbol.
+    useEffect(() => { updateSymbolInput(urlSymbol); }, [urlSymbol, updateSymbolInput]);
+
+    // The active URL scope owns lookup, POST and UI completion.
+    // Cleanup also invalidates direct retries started under this same scope.
     useEffect(() => {
-        const bench = urlBenchmark || primarySymbol || DEFAULT_BENCHMARK;
-        setBenchmark((current) => (current === bench ? current : bench));
-
-        if (!urlSymbol) {
-            return undefined;
-        }
-
-        setSymbol((current) => (current === urlSymbol ? current : urlSymbol));
-
-        const key = `${urlSymbol}|${bench}`;
-        if (analyzedKeyRef.current === key || inFlightKeyRef.current === key) {
-            return undefined;
-        }
-
+        const bench = effectiveBenchmark;
         let cancelled = false;
         const requestId = ++resolveRequestIdRef.current;
-        inFlightKeyRef.current = key;
+        const inputRevision = symbolInputRef.current.revision;
+        const cleanup = () => {
+            cancelled = true;
+            ++analysisRequestIdRef.current;
+            if (requestId === resolveRequestIdRef.current) {
+                ++resolveRequestIdRef.current;
+                inFlightKeyRef.current = '';
+            }
+        };
+        setBenchmark((current) => (current === bench ? current : bench));
 
+        const key = `${urlSymbol}|${bench}|${urlExchange}`;
+        if (urlSymbol && (analyzedKeyRef.current === key || inFlightKeyRef.current === key)) {
+            return cleanup;
+        }
+
+        ++analysisRequestIdRef.current;
+        analyzedKeyRef.current = '';
+        setSelectedStock(null);
+        setResult(null);
+        setLastRequestedSymbol(urlSymbol);
+        setManualFallbackVisible(false);
+        setManualRsResult(null);
+        setManualFormExpanded(true);
+        setManualRsValues({ stockLatestClose: '', indexLatestClose: '', stockPreviousClose: '', indexPreviousClose: '' });
+        setLoading(Boolean(urlSymbol));
+        if (!urlSymbol) return cleanup;
+
+        inFlightKeyRef.current = key;
         (async () => {
             let stock = null;
             if (urlSymbol.length >= 2) {
@@ -470,34 +526,28 @@ export default function StockExplorerPage() {
                         params: { q: urlSymbol, limit: 20 },
                         skipErrorToast: true,
                     });
-                    if (cancelled || requestId !== resolveRequestIdRef.current) {
-                        return;
-                    }
-                    stock = resolveStockFromSearchRows(res.data?.data || [], urlSymbol);
+                    if (cancelled || requestId !== resolveRequestIdRef.current) return;
+                    stock = resolveStockFromSearchRows(res.data?.data || [], urlSymbol, urlExchange);
                 } catch {
                     stock = null;
                 }
             }
-            if (cancelled || requestId !== resolveRequestIdRef.current) {
-                return;
+            if (cancelled || requestId !== resolveRequestIdRef.current) return;
+            // The URL analysis may finish while the user drafts another input.
+            // Do not restore a selection that would override that newer edit.
+            if (symbolInputRef.current.revision === inputRevision
+                && symbolInputRef.current.value.trim().toUpperCase() === urlSymbol) {
+                setSelectedStock(stock);
             }
-            setSelectedStock(stock);
-            await runAnalysisFor(urlSymbol, stock?.exchange, bench);
+            await runAnalysisFor(urlSymbol, urlExchange || stock?.exchange, bench, key);
         })().finally(() => {
             if (requestId === resolveRequestIdRef.current && inFlightKeyRef.current === key) {
                 inFlightKeyRef.current = '';
             }
         });
 
-        return () => {
-            cancelled = true;
-            // A cancelled stock lookup cannot complete the analysis. Release
-            // its key so StrictMode's replacement effect can resolve it again.
-            if (requestId === resolveRequestIdRef.current && inFlightKeyRef.current === key) {
-                inFlightKeyRef.current = '';
-            }
-        };
-    }, [urlSymbol, urlBenchmark, primarySymbol, runAnalysisFor]);
+        return cleanup;
+    }, [urlSymbol, urlBenchmark, urlExchange, effectiveBenchmark, runAnalysisFor]);
 
     const chartData = result?.chart || [];
     const normalizedGainData = result?.normalized_gain_chart || [];
@@ -652,13 +702,13 @@ export default function StockExplorerPage() {
                                 value={symbol}
                                 exchange={null}
                                 onChange={(s) => {
-                                    setSymbol(s);
+                                    updateSymbolInput(s);
                                     setSelectedStock(null);
                                 }}
                                 onSelect={(stock) => {
                                     setSelectedStock(stock);
-                                    setSymbol(stock.symbol);
-                                    syncExplorerParams(stock.symbol, benchmark);
+                                    updateSymbolInput(stock.symbol);
+                                    syncExplorerParams(stock.symbol, benchmark, { exchange: stock.exchange });
                                 }}
                             />
                             {selectedStock && (
@@ -679,7 +729,9 @@ export default function StockExplorerPage() {
                                         setBenchmark(nextBenchmark);
                                         const currentSymbol = selectedStock?.symbol || symbol.trim();
                                         if (currentSymbol) {
-                                            syncExplorerParams(currentSymbol, nextBenchmark);
+                                            syncExplorerParams(currentSymbol, nextBenchmark, {
+                                                exchange: selectedStock?.exchange || (currentSymbol.trim().toUpperCase() === urlSymbol ? urlExchange : ''),
+                                            });
                                         }
                                     }}
                                 >
