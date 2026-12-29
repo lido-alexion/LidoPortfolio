@@ -601,7 +601,7 @@ const APP_DOCUMENTATION_BASE = [
         match: (p) => pathStarts(p, '/explorer'),
         summary: 'Universe-cache analytics: price cards, relative strength, charts, normalized gain.',
         overview:
-            'Stock Explorer (sidebar → Market) analyses stocks from the universe price cache over selectable windows (1M / 3M / 6M / 1Y). Use it to compare strength versus benchmarks and peers.',
+            'Stock Explorer (sidebar → Market) analyses stocks from the universe price cache over selectable windows (1M / 3M / 6M / 1Y). Use it to compare strength versus benchmarks and peers. Selecting an NSE or BSE listing keeps that exchange when changing benchmarks, retrying analysis or copying the Explorer URL.',
         controls: [
             { name: 'Period toggles', description: 'Choose the lookback window for cards and charts.' },
             { name: 'Relative strength / charts', description: 'Compare normalized performance across selected symbols or vs indices.' },

@@ -30,6 +30,8 @@ Attribution separates strategy-owned, unmanaged, security/holding, charges/cash,
 
 Review surfaces explain recommendations, executed recommendations, holdings, strategy outcomes, benchmark comparisons, evaluation evidence, and historical decisions. They are analytical/read-only unless a separately documented lifecycle action is explicitly invoked. Dashboard, Explorer, performance/tax, review reports, evaluation profile, stock research, and recommendation preview serve different explanatory scopes.
 
+Explorer analysis follows the current symbol, benchmark and exchange selection. A superseded lookup or analysis must not replace results, show an obsolete error/manual fallback, or clear the current loading state. Explicit retries remain available after completion. Selecting an NSE or BSE listing preserves that exchange across benchmark changes, retries and copied URLs through the optional `exchange=NSE|BSE` query parameter. Existing symbol/benchmark links without an exchange retain the existing NSE-first resolution; an explicit exchange must not silently fall back to another listing. API validation and universe-cache-only analysis remain unchanged.
+
 ## 7. Recommendation Outcome Evaluation
 
 Outcome evaluation uses recorded entry/reference evidence, action type, holding period, realized/observed return, benchmark-relative return, and exit evidence. It must distinguish an opportunity outcome from a live recommendation's lifecycle and does not retroactively change that recommendation's original decision.
