@@ -825,3 +825,5 @@ Schedule::command('stox:fundamentals-bootstrap-work-once --batch=10')
     ->everyMinute()->timezone($timezone)->withoutOverlapping(5)->name('fundamentals-bootstrap-queue');
 
 Schedule::command('ops:maintain-log-triages')->everyTenMinutes()->withoutOverlapping()->name('log-triage-maintenance');
+// All schedules are disabled at creation; this tick only claims explicitly enabled or manual work.
+Schedule::command('stox:chatgpt-schedules')->everyMinute()->withoutOverlapping(15)->onOneServer()->name('chatgpt-supervisor');

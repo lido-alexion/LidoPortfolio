@@ -13,6 +13,7 @@ const ADMIN_SIDEBAR_ITEM_IDS = new Set([
     'notification-settings',
     'profile',
     'vps-health',
+    'chatgpt-supervisor',
 ]);
 
 export function buildAdminSidebarCatalog(catalog) {

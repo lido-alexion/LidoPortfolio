@@ -45,6 +45,12 @@ class ScopeTests(unittest.TestCase):
         self.assertTrue(scope["deployable"])
         self.assertFalse(scope["backend"])
 
+    def test_private_browser_companion_requires_both_gates_and_deployment(self):
+        scope = classify(["chatgpt-supervisor/server.mjs"])
+        self.assertTrue(scope["backend"])
+        self.assertTrue(scope["frontend"])
+        self.assertTrue(scope["deployable"])
+
     def test_journey_contract_runs_frontend_ci_without_release(self):
         scope = classify(["docs/user-journeys/01-home.md"])
         self.assertTrue(scope["frontend"])

@@ -14,21 +14,21 @@ BACKEND = (
     "app/routes/*", "app/scripts/**", "app/deploy/**", "app/tests/*.php",
     "app/tests/**/*.php", "app/composer.json", "app/composer.lock",
     "app/phpunit.xml", "app/openapi/**", "app/public/docs/openapi-v1.json",
-    "shared/**", "deploy/**", "scripts/**", ".github/workflows/*.yml", ".github/workflows/*.yaml",
+    "shared/**", "deploy/**", "chatgpt-supervisor/**", "scripts/**", ".github/workflows/*.yml", ".github/workflows/*.yaml",
 )
 FRONTEND = (
     "app/resources/*", "app/resources/**/*", "app/tests/js/*",
     "app/tests/js/**/*", "app/tests/e2e/**", "docs/user-journeys/**",
     "app/package.json", "app/package-lock.json", "app/scripts/write-build-info.mjs",
     "app/tsconfig.json", "app/vite.config.js", "app/vitest.config.js",
-    "scripts/**", ".github/workflows/*.yml", ".github/workflows/*.yaml",
+    "chatgpt-supervisor/**", "scripts/**", ".github/workflows/*.yml", ".github/workflows/*.yaml",
 )
 DEPLOYABLE = (
     "app/app/*", "app/bootstrap/*", "app/config/*", "app/database/*",
     "app/routes/*", "app/scripts/**", "app/deploy/**", "app/tests/*.php",
     "app/tests/**/*.php", "app/composer.json", "app/composer.lock",
     "app/phpunit.xml", "app/openapi/**", "app/public/docs/openapi-v1.json",
-    "shared/**", "deploy/**", "app/resources/*", "app/resources/**/*",
+    "shared/**", "deploy/**", "chatgpt-supervisor/**", "app/resources/*", "app/resources/**/*",
     "app/tests/js/*", "app/tests/js/**/*", "app/package.json",
     "app/package-lock.json", "app/scripts/write-build-info.mjs",
     "app/tsconfig.json", "app/vite.config.js", "app/vitest.config.js",
