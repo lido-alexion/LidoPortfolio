@@ -238,7 +238,8 @@ final class ArtifactLegacyProjectionService
                 $target = $dependency->targetVersion;
                 $artifact = $target?->artifact;
                 $metadata = is_array($target?->content_json['metadata'] ?? null) ? $target->content_json['metadata'] : [];
-                if ($artifact?->artifact_type !== ArtifactType::SCREENER) {
+                if ($target?->status !== ReusableArtifactVersion::STATUS_PUBLISHED
+                    || $artifact?->artifact_type !== ArtifactType::SCREENER) {
                     return false;
                 }
                 $slugMatches = $slug !== '' && $slug === (string) $artifact->slug;
@@ -283,10 +284,29 @@ final class ArtifactLegacyProjectionService
             }
             $runtimeVersions = ScreenerVersion::query()->where('screener_id', $local->id)->get()
                 ->filter(fn (ScreenerVersion $row) => (int) (($row->metadata_json ?? [])['reusable_artifact_version_id'] ?? 0) === (int) $target->id);
-            if ($runtimeVersions->count() !== 1) {
+            if ($runtimeVersions->count() > 1) {
                 throw new InvalidArgumentException('Pinned Screener artifact version must have exactly one matching Portfolio runtime version. Rebind the exact Screener version before upgrading this Strategy.');
             }
-            $runtimeVersion = $runtimeVersions->sole();
+            if ($runtimeVersions->isEmpty()) {
+                if ($target->status !== ReusableArtifactVersion::STATUS_PUBLISHED
+                    || $target->artifact?->artifact_type !== ArtifactType::SCREENER
+                    || (int) $target->artifact_id !== (int) $local->reusable_artifact_id) {
+                    throw new InvalidArgumentException('Pinned Screener dependency must resolve to its exact published artifact version.');
+                }
+                $targetDefinition = is_array($target->content_json['definition'] ?? null)
+                    ? $target->content_json['definition']
+                    : [];
+                $targetDefinition = $this->screenerValidator->validate($targetDefinition);
+                $scopeEvidence = $this->screenerScopeEvidence($profile, $target);
+                $runtimeVersion = $this->screenerVersioning->captureArtifactDependencyVersion(
+                    $local,
+                    $target,
+                    $targetDefinition,
+                    $scopeEvidence,
+                );
+            } else {
+                $runtimeVersion = $runtimeVersions->sole();
+            }
             $source['screener_id'] = (int) $local->id;
             $source['screener_version_id'] = (int) $runtimeVersion->id;
             return $source;
@@ -315,6 +335,41 @@ final class ArtifactLegacyProjectionService
         }
 
         return $definition;
+    }
+
+    /** @return array{scope:string,watchlist_id:?int,index_symbol:?string} */
+    private function screenerScopeEvidence(PortfolioProfile $profile, ReusableArtifactVersion $version): array
+    {
+        $metadata = is_array($version->content_json['metadata'] ?? null) ? $version->content_json['metadata'] : [];
+        $settings = is_array($metadata['suggested_binding_settings'] ?? null) ? $metadata['suggested_binding_settings'] : [];
+        $universe = $metadata['universe'] ?? null;
+        $settingScope = $settings['scope'] ?? null;
+        $known = [...ScreenerCatalog::SCOPES, 'all', 'all_active_equities', 'portfolio', 'holding'];
+        if (($universe !== null && (! is_string($universe) || ! in_array($universe, $known, true)))
+            || ($settingScope !== null && (! is_string($settingScope) || ! in_array($settingScope, $known, true)))) {
+            throw new InvalidArgumentException('Pinned Screener dependency has invalid immutable universe evidence.');
+        }
+        $universeScope = is_string($universe) ? ScreenerCatalog::normalizeUniverseScope($universe) : null;
+        $settingsScope = is_string($settingScope) ? ScreenerCatalog::normalizeUniverseScope($settingScope) : null;
+        if ($universeScope !== null && $settingsScope !== null && $universeScope !== $settingsScope) {
+            throw new InvalidArgumentException('Pinned Screener dependency has conflicting immutable universe evidence.');
+        }
+        $scope = $settingsScope ?? $universeScope;
+        if ($scope === null) {
+            throw new InvalidArgumentException('Pinned Screener dependency is missing immutable universe evidence.');
+        }
+
+        $watchlistId = $scope === 'watchlist' ? (int) ($settings['watchlist_id'] ?? 0) : 0;
+        $indexSymbol = $scope === 'index' ? strtoupper(trim((string) ($settings['index_symbol'] ?? ''))) : '';
+        if ($scope === 'watchlist' && ($watchlistId < 1 || ! Watchlist::query()->whereKey($watchlistId)->where('profile_id', $profile->id)->exists())) {
+            // Watchlist IDs are Portfolio-local and cannot be inferred from the current Screener row.
+            throw new InvalidArgumentException('Pinned watchlist Screener dependency has no unambiguous Portfolio-local watchlist mapping.');
+        }
+        if ($scope === 'index' && $indexSymbol === '') {
+            throw new InvalidArgumentException('Pinned index Screener dependency is missing its immutable index symbol.');
+        }
+
+        return ['scope' => $scope, 'watchlist_id' => $scope === 'watchlist' ? $watchlistId : null, 'index_symbol' => $scope === 'index' ? $indexSymbol : null];
     }
 
     /** @param array<string,mixed> $content @param array<string,mixed> $definition @param array<string,mixed> $settings */
