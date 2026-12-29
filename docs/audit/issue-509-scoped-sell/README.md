@@ -1,6 +1,9 @@
 # Issue 509 — current local review handoff
 
-For the subsequent hosted frontend regression investigation and local fix, see
+For the latest local late-404 correction and verification, see
+[the late-404 handoff](late-404-handoff.md).
+
+For the preceding hosted frontend regression investigation and local fix, see
 [the CI regression handoff](ci-regression-handoff.md).
 
 Prepared 2026-12-29 on `codex/sell-readonly-scoped-20261229` for one local PR

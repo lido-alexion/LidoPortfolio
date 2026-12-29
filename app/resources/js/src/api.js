@@ -310,8 +310,17 @@ api.interceptors.response.use(
                 || url.includes('/invites/')
                 || url.includes('/reset-password/');
 
+            // An earlier read may belong to another portfolio or report a missing
+            // resource, neither of which revokes the active sale's portfolio.
+            // Auth failures remain session-wide; explicit submission failures
+            // retain their conservative recovery boundary.
+            const requestPortfolioId = error?.config?.headers?.['X-Profile-Id'];
+            const activePortfolioMissing = isPortfolioNotFoundError(error)
+                && requestPortfolioId != null
+                && String(requestPortfolioId) === String(getActivePortfolioId());
             if ((error?.config?.sellOperation || isLocalSellOpen())
-                && [401, 419, 404].includes(status)) {
+                && ([401, 419].includes(status)
+                    || (status === 404 && (error?.config?.sellOperation || activePortfolioMissing)))) {
                 if (status === 419) resetCsrfCookie();
                 requireLocalSellRecovery(status === 404 ? 'portfolio' : 'authentication');
                 // Preserve the exact pending transaction. Verification does not
@@ -322,6 +331,7 @@ api.interceptors.response.use(
 
             if (
                 isPortfolioNotFoundError(error)
+                && !isLocalSellOpen()
                 && error?.config
                 && !error.config._portfolioRecoveryAttempted
                 && shouldAttachProfileHeader(url, error.config.method)

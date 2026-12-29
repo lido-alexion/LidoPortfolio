@@ -384,12 +384,17 @@ for (const width of [390, 1440]) {
     });
 }
 
-for (const width of [390, 1440]) {
-    test(`earlier GET failure defers API diagnostic until Finish (${width}px)`, async ({ page }) => {
+for (const width of [390, 1440]) for (const scenario of [
+    { status: 500, message: 'Synthetic earlier read failure', recovery: false },
+    { status: 404, message: 'Resource not found.', recovery: false },
+    { status: 404, message: 'Portfolio not found.', recovery: true },
+]) {
+    const { status, message, recovery } = scenario;
+    test(`earlier GET ${status} ${recovery ? 'revokes the invalid active portfolio' : 'preserves the draft'} and defers diagnostics until Finish (${width}px)`, async ({ page }) => {
         const posts = await fixture(page, width, 'NSE');
         await openSale(page);
         await page.getByRole('button', { name: 'Cancel sell', exact: true }).click();
-        let release, readStarted = false;
+        let release, readStarted = false, requestsAtRelease;
         const delayed = new Promise(resolve => { release = resolve; });
         const reports = diagnosticEvidence.get(page).reports;
         let failOnce = true;
@@ -398,16 +403,40 @@ for (const width of [390, 1440]) {
             failOnce = false;
             readStarted = true;
             await delayed;
-            await route.fulfill({ status: 500, json: { message: 'Synthetic earlier read failure' } });
+            await route.fulfill({ status, json: { message } });
         });
+        const response = page.waitForResponse(r => new URL(r.url()).pathname === '/api/transactions' && r.status() === status);
         try {
             await page.getByRole('button', { name: 'Finish and open Transactions', exact: true }).click();
             await expect.poll(() => readStarted).toBe(true);
             await page.goBack();
-            await expect(page.getByRole('region', { name: 'Preparing sale' })).toBeVisible();
+            await expect(page.getByLabel('Stock', { exact: true })).toHaveValue('TCS — Tata Consultancy Services');
+            await confirmVenue(page, 'NSE');
+            await page.getByLabel('Quantity', { exact: true }).fill('2');
+            await page.getByLabel('Price', { exact: true }).fill('130');
+            await page.getByLabel('Notes', { exact: true }).fill('Unsaved sale edits survive');
+            expect(reports).toEqual([]);
+            expect(posts).toEqual([]);
+            requestsAtRelease = diagnosticEvidence.get(page).requests.length;
         } finally { release(); }
-        await expect(page.getByLabel('Stock', { exact: true })).toHaveValue('TCS — Tata Consultancy Services');
+        expect(await (await response).finished()).toBeNull();
         await page.clock.fastForward(5000);
+        expect(diagnosticEvidence.get(page).requests).toHaveLength(requestsAtRelease);
+        if (recovery) {
+            await expect(page.getByRole('button', { name: 'Verify session and resume', exact: true })).toBeVisible();
+            await expect(page.getByLabel('Notes', { exact: true })).toHaveCount(0);
+            expect(reports).toEqual([]);
+            expect(posts).toEqual([]);
+            await page.getByRole('button', { name: 'Verify session and resume', exact: true }).click();
+            await expect(page.getByLabel('Stock', { exact: true })).toHaveValue('TCS — Tata Consultancy Services');
+        } else {
+            await expect(page.getByLabel('Quantity', { exact: true })).toHaveValue('2');
+            await expect(page.getByLabel('Price', { exact: true })).toHaveValue('130');
+            await expect(page.getByLabel('Notes', { exact: true })).toHaveValue('Unsaved sale edits survive');
+            await expect(page.getByRole('checkbox', { name: 'I confirm the execution venue from my contract note' })).toBeChecked();
+            await expect(page.getByRole('button', { name: 'Save Transaction', exact: true })).toBeEnabled();
+            await expect(page.getByRole('button', { name: 'Verify session and resume', exact: true })).toHaveCount(0);
+        }
         expect(reports).toEqual([]);
         expect(posts).toEqual([]);
         const notification = page.getByRole('button', { name: 'Close notification', exact: true });
@@ -415,8 +444,8 @@ for (const width of [390, 1440]) {
         await page.getByRole('button', { name: 'Cancel sell', exact: true }).click();
         await page.getByRole('button', { name: 'Finish and open Transactions', exact: true }).click();
         await expect.poll(() => reports.length).toBe(1);
-        await expectFailureDiagnostic(page, 'get', 500);
-        expect(reports[0].postDataJSON()).toMatchObject({ method: 'get', status: 500 });
+        await expectFailureDiagnostic(page, 'get', status);
+        expect(reports[0].postDataJSON()).toMatchObject({ method: 'get', status });
         expect(reports[0].postDataJSON().endpoint).toMatch(/^\/api\/transactions/);
         expect(posts).toEqual([]);
     });

@@ -256,3 +256,64 @@ it('resumes a pre-dispatch deferred report if Finish fires before cancellation s
         release(); api.defaults.adapter = originalAdapter;
     }
 });
+
+it.each([
+    [404, 'Resource not found.', '1', '1', null],
+    [404, 'Resource not found.', '1', '2', null],
+    [404, 'Portfolio not found.', '1', '2', null],
+    [404, 'Portfolio not found.', null, '2', null],
+    [404, 'Portfolio not found.', '2', '2', 'portfolio'],
+    [401, 'Unauthenticated.', '1', '2', 'authentication'],
+    [419, 'CSRF token mismatch.', '1', '2', 'authentication'],
+])('late %s (%s), requested portfolio %s, active %s: recovery %s', async (status, message, requested, active, reason) => {
+    const { createLocalSellDraft, discardLocalSellDraft } = await import('../../../resources/js/src/utils/localSellActivity');
+    const { registerPortfolioRecovery } = await import('../../../resources/js/src/portfolio/portfolioRecovery');
+    setAuthSessionUserId(7);
+    if (requested) sessionStorage.setItem('portfolio_active_id', requested);
+    else sessionStorage.removeItem('portfolio_active_id');
+    const previous = api.defaults.adapter;
+    const dispatched = [];
+    let fail;
+    api.defaults.adapter = config => {
+        dispatched.push(config.url);
+        if (config.url !== '/v1/protections') return Promise.resolve({ config, status: 202, data: {}, headers: {} });
+        expect(config.headers['X-Profile-Id'] ?? null).toBe(requested);
+        return new Promise((resolve, reject) => {
+            fail = () => reject(new axios.AxiosError('late read', undefined, config, null, {
+                config, status, data: { message }, headers: {},
+            }));
+        });
+    };
+    const recoverPortfolio = vi.fn();
+    registerPortfolioRecovery(recoverPortfolio);
+    const ensure = vi.spyOn(csrf, 'ensureCsrfCookie');
+    const reset = vi.spyOn(csrf, 'resetCsrfCookie');
+    const recovery = vi.fn();
+    const unauthorized = vi.fn();
+    window.addEventListener('local-sell-recovery-required', recovery);
+    window.addEventListener('portfolio-unauthorized', unauthorized);
+    let id;
+    try {
+        const read = api.get('/v1/protections', { skipErrorToast: true });
+        const rejected = expect(read).rejects.toMatchObject({ response: { status } });
+        await vi.waitFor(() => expect(fail).toBeTypeOf('function'));
+        sessionStorage.setItem('portfolio_active_id', active);
+        id = createLocalSellDraft({ quantity: 4 }, 7, active);
+        expect(id).toBeTruthy();
+        fail(); await rejected;
+        expect(recovery).toHaveBeenCalledTimes(reason ? 1 : 0);
+        if (reason) expect(recovery.mock.calls[0][0].detail.reason).toBe(reason);
+        expect(unauthorized).toHaveBeenCalledTimes(status === 401 ? 1 : 0);
+        expect(reset).toHaveBeenCalledTimes(status === 419 ? 1 : 0);
+        expect(ensure).not.toHaveBeenCalled();
+        expect(recoverPortfolio).not.toHaveBeenCalled();
+        expect(dispatched).toEqual(['/v1/protections']);
+        discardLocalSellDraft(id);
+        await vi.waitFor(() => expect(dispatched).toEqual(['/v1/protections', '/ops/api-failures']));
+    } finally {
+        discardLocalSellDraft(id); api.defaults.adapter = previous;
+        registerPortfolioRecovery(null);
+        window.removeEventListener('local-sell-recovery-required', recovery);
+        window.removeEventListener('portfolio-unauthorized', unauthorized);
+    }
+});
