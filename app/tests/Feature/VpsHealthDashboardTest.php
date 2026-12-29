@@ -160,6 +160,155 @@ class VpsHealthDashboardTest extends TestCase
         $this->assertArrayNotHasKey('private_value', $rollup->metrics);
     }
 
+    public function test_lido_status_is_stored_only_as_schema3_allowlist_and_never_in_disk_rollup(): void
+    {
+        $observed = (float) now()->format('U.u');
+        $snapshot = [
+            'schema_version' => 3, 'observed_at' => $observed,
+            'service' => ['state' => 'active', 'observed_at' => $observed, 'age_seconds' => 0, 'freshness' => 'fresh', 'boot_enabled' => true, 'restart_count' => 0],
+            'boot' => ['state' => 'healthy', 'observed_at' => $observed, 'age_seconds' => 0, 'freshness' => 'fresh', 'enabled' => true],
+            'reconciliation' => ['state' => 'healthy', 'observed_at' => $observed, 'age_seconds' => 0, 'freshness' => 'fresh', 'last_success_at' => $observed, 'cycle_count' => 1, 'version' => 'c8007328dd5429d2ee4a6d9fd667866baca5031c'],
+            'database' => ['last_mutation_at' => null, 'last_mutation_age_seconds' => null], 'pending_counts' => [],
+            'supervisors' => [['supervisor_id' => 'sup-test', 'project' => 'fixture', 'generation' => 1, 'lifecycle' => 'active', 'heartbeat_age_seconds' => 0, 'legacy_unmapped' => false, 'legacy_inventory' => 'reviewed', 'responsibilities' => [['kind' => 'work', 'generation' => 1, 'conflict' => false, 'project' => 'fixture', 'work_id' => 'issue-452']], 'task_evidence' => ['running' => 0, 'attempted' => 0, 'dispatch_intents' => 0, 'pending_counts' => ['ready' => 0, 'awaiting_approval' => 0, 'needs_review' => 0], 'process_liveness' => 'unknown']]],
+            'event_integration' => 'not_implemented', 'errors' => [],
+        ];
+        app(VpsHealthSampleService::class)->record([
+            'time' => now()->toIso8601String(), 'status' => 'ok', 'issues' => [],
+            'metrics' => ['root_used_percent' => 12, 'lido_status' => [
+                'schema_version' => 3, 'availability' => 'available', 'observed_at' => $observed, 'evaluated_at' => $observed, 'valid_until' => $observed + 120,
+                'service_state' => 'active', 'service_fresh' => true, 'boot_state' => 'healthy', 'boot_fresh' => true,
+                'service_valid_until' => $observed + 120, 'boot_valid_until' => $observed + 120,
+                'reconciliation_state' => 'healthy', 'reconciliation_fresh' => true, 'last_success_fresh' => true,
+                'reconciliation_valid_until' => $observed + 120, 'last_success_valid_until' => $observed + 120,
+                'release_identity_state' => 'verified', 'service_cycle_state' => 'healthy', 'service_cycle_valid_until' => $observed + 120, 'process_liveness' => 'unknown',
+                'snapshot' => $snapshot,
+            ]],
+        ]);
+        $stored = VpsHealthSample::query()->sole()->metrics;
+        $lido = $stored['lido_status'];
+        $this->assertSame('unknown', $lido['process_liveness']);
+        $this->assertSame('available', $lido['availability']);
+        $this->assertSame(12, VpsHealthDiskHourlyRollup::query()->sole()->metrics['root_used_percent']);
+        $this->assertArrayNotHasKey('lido_status', VpsHealthDiskHourlyRollup::query()->sole()->metrics);
+        $admin = User::factory()->admin()->create();
+        $this->actingAs($admin)->getJson('/api/v1/admin/vps-health')
+            ->assertOk()
+            ->assertJsonPath('data.latest.metrics.lido_status.observed_at', $observed)
+            ->assertJsonPath('data.latest.metrics.lido_status.snapshot.supervisors.0.supervisor_id', 'sup-test')
+            ->assertJsonPath('data.samples.0.metrics.lido_status.snapshot', null)
+            ->assertJsonPath('data.samples.0.metrics.lido_status.supervisor_count', 1)
+            ->assertJsonPath('data.samples.0.metrics.lido_status.lifecycle_counts.active', 1);
+    }
+
+    public function test_lido_status_rejects_malformed_nested_fields_instead_of_projecting_them(): void
+    {
+        $valid = [
+            'schema_version' => 3, 'availability' => 'available', 'observed_at' => 1000, 'evaluated_at' => 1000, 'valid_until' => 1120,
+            'service_state' => 'active', 'service_fresh' => true, 'service_valid_until' => 1120,
+            'boot_state' => 'healthy', 'boot_fresh' => true, 'boot_valid_until' => 1120,
+            'reconciliation_state' => 'healthy', 'reconciliation_fresh' => true, 'reconciliation_valid_until' => 1120,
+            'last_success_fresh' => true, 'last_success_valid_until' => 1120, 'release_identity_state' => 'verified',
+            'service_cycle_state' => 'healthy', 'service_cycle_valid_until' => 1120, 'process_liveness' => 'unknown',
+            'snapshot' => ['schema_version' => 3, 'observed_at' => 1000,
+                'service' => ['state' => 'active', 'observed_at' => 1000, 'age_seconds' => 0, 'freshness' => 'fresh', 'boot_enabled' => true, 'restart_count' => 0],
+                'boot' => ['state' => 'healthy', 'observed_at' => 1000, 'age_seconds' => 0, 'freshness' => 'fresh', 'enabled' => true],
+                'reconciliation' => ['state' => 'healthy', 'observed_at' => 1000, 'age_seconds' => 0, 'freshness' => 'fresh', 'last_success_at' => 1000, 'cycle_count' => 1, 'version' => 'c8007328dd5429d2ee4a6d9fd667866baca5031c'],
+                'database' => ['last_mutation_at' => null, 'last_mutation_age_seconds' => null], 'pending_counts' => [], 'supervisors' => [], 'event_integration' => 'unknown', 'errors' => []],
+        ];
+        $this->assertSame('available', app(VpsHealthSampleService::class)->normalizeLidoStatus($valid)['availability']);
+        foreach ([
+            static function (&$v) { $v['snapshot']['service']['state'] = ['active']; },
+            static function (&$v) { $v['snapshot']['reconciliation']['version'] = ['private payload']; },
+            static function (&$v) { $v['snapshot']['supervisors'][] = ['supervisor_id' => 'safe', 'task_id' => 'secret']; },
+            static function (&$v) { $v['snapshot']['pending_counts']['unsafe/path'] = 1; },
+            static function (&$v) { $v['snapshot']['errors'][] = 'credential-secret'; },
+            static function (&$v) { $v['service_cycle_state'] = 'failed'; },
+        ] as $mutate) {
+            $candidate = $valid; $mutate($candidate);
+            app(VpsHealthSampleService::class)->record(['time' => now()->toIso8601String(), 'status' => 'ok', 'issues' => [], 'metrics' => ['lido_status' => $candidate]]);
+            $stored = VpsHealthSample::query()->latest('id')->first()->metrics['lido_status'];
+            $this->assertSame('unavailable', $stored['availability']);
+            $this->assertNull($stored['snapshot']);
+        }
+    }
+
+    public function test_historical_health_samples_without_lido_status_remain_supported(): void
+    {
+        app(VpsHealthSampleService::class)->record([
+            'time' => now()->toIso8601String(), 'status' => 'ok', 'issues' => [], 'metrics' => ['load1' => 1],
+        ]);
+        $this->assertSame('unavailable', VpsHealthSample::query()->sole()->metrics['lido_status']['availability']);
+        $this->actingAs(User::factory()->admin()->create())->getJson('/api/v1/admin/vps-health')
+            ->assertOk()->assertJsonPath('data.samples.0.metrics.lido_status.availability', 'unavailable');
+    }
+
+    public function test_server_expiry_clears_an_old_normalized_lido_snapshot(): void
+    {
+        $observed = now()->subSeconds(121)->timestamp;
+        $snapshot = ['schema_version' => 3, 'observed_at' => $observed,
+            'service' => ['state' => 'active', 'observed_at' => $observed, 'age_seconds' => 0, 'freshness' => 'fresh', 'boot_enabled' => true, 'restart_count' => 0],
+            'boot' => ['state' => 'healthy', 'observed_at' => $observed, 'age_seconds' => 0, 'freshness' => 'fresh', 'enabled' => true],
+            'reconciliation' => ['state' => 'healthy', 'observed_at' => $observed, 'age_seconds' => 0, 'freshness' => 'fresh', 'last_success_at' => $observed, 'cycle_count' => 1, 'version' => 'c8007328dd5429d2ee4a6d9fd667866baca5031c'],
+            'database' => ['last_mutation_at' => null, 'last_mutation_age_seconds' => null], 'pending_counts' => [], 'supervisors' => [], 'event_integration' => 'unknown', 'errors' => []];
+        app(VpsHealthSampleService::class)->record(['time' => now()->toIso8601String(), 'status' => 'ok', 'issues' => [], 'metrics' => ['lido_status' => [
+            'schema_version' => 3, 'availability' => 'available', 'observed_at' => $observed, 'evaluated_at' => $observed, 'valid_until' => $observed + 120,
+            'service_state' => 'active', 'service_fresh' => true, 'service_valid_until' => $observed + 120,
+            'boot_state' => 'healthy', 'boot_fresh' => true, 'boot_valid_until' => $observed + 120,
+            'reconciliation_state' => 'healthy', 'reconciliation_fresh' => true, 'reconciliation_valid_until' => $observed + 450,
+            'last_success_fresh' => true, 'last_success_valid_until' => $observed + 450, 'release_identity_state' => 'verified',
+            'service_cycle_state' => 'healthy', 'service_cycle_valid_until' => $observed + 120, 'process_liveness' => 'unknown', 'snapshot' => $snapshot,
+        ]]]);
+        $this->actingAs(User::factory()->admin()->create())->getJson('/api/v1/admin/vps-health')
+            ->assertOk()->assertJsonPath('data.latest.metrics.lido_status.availability', 'unavailable')
+            ->assertJsonPath('data.latest.metrics.lido_status.snapshot', null);
+    }
+
+    public function test_server_expiry_preserves_independently_fresh_service_evidence(): void
+    {
+        $observed = (float) now()->format('U.u') - 1;
+        $recAt = $observed - 400;
+        $snapshot = ['schema_version' => 3, 'observed_at' => $observed,
+            'service' => ['state' => 'active', 'observed_at' => $observed, 'age_seconds' => 0, 'freshness' => 'fresh', 'boot_enabled' => true, 'restart_count' => 1],
+            'boot' => ['state' => 'healthy', 'observed_at' => $observed, 'age_seconds' => 0, 'freshness' => 'fresh', 'enabled' => true],
+            'reconciliation' => ['state' => 'healthy', 'observed_at' => $recAt, 'age_seconds' => 400, 'freshness' => 'fresh', 'last_success_at' => $recAt, 'cycle_count' => 2, 'version' => 'c8007328dd5429d2ee4a6d9fd667866baca5031c'],
+            'database' => ['last_mutation_at' => null, 'last_mutation_age_seconds' => null], 'pending_counts' => [], 'supervisors' => [], 'event_integration' => 'unknown', 'errors' => []];
+        app(VpsHealthSampleService::class)->record(['time' => now()->toIso8601String(), 'status' => 'ok', 'issues' => [], 'metrics' => ['lido_status' => [
+            'schema_version' => 3, 'availability' => 'available', 'observed_at' => $observed, 'evaluated_at' => $observed, 'valid_until' => $observed + 120,
+            'service_state' => 'active', 'service_fresh' => true, 'service_valid_until' => $observed + 120,
+            'boot_state' => 'healthy', 'boot_fresh' => true, 'boot_valid_until' => $observed + 120,
+            'reconciliation_state' => 'healthy', 'reconciliation_fresh' => true, 'reconciliation_valid_until' => $recAt + 450,
+            'last_success_fresh' => true, 'last_success_valid_until' => $recAt + 450, 'release_identity_state' => 'verified',
+            'service_cycle_state' => 'healthy', 'service_cycle_valid_until' => $recAt + 450, 'process_liveness' => 'unknown', 'snapshot' => $snapshot,
+        ]]]);
+
+        $this->travelTo(now()->addSeconds(52));
+        try {
+            $this->actingAs(User::factory()->admin()->create())->getJson('/api/v1/admin/vps-health')
+                ->assertOk()->assertJsonPath('data.latest.metrics.lido_status.availability', 'available')
+                ->assertJsonPath('data.latest.metrics.lido_status.snapshot', null)
+                ->assertJsonPath('data.latest.metrics.lido_status.display_snapshot.service.state', 'active')
+                ->assertJsonPath('data.latest.metrics.lido_status.display_snapshot.service.restart_count', 1)
+                ->assertJsonPath('data.latest.metrics.lido_status.display_snapshot.reconciliation.state', 'unknown')
+                ->assertJsonPath('data.latest.metrics.lido_status.service_cycle_state', 'unknown');
+        } finally {
+            $this->travelBack();
+        }
+    }
+
+    public function test_api_revalidates_legacy_stored_nested_lido_values(): void
+    {
+        VpsHealthSample::query()->create(['sampled_at' => now(), 'status' => 'ok', 'issues' => [],
+            'metrics' => ['lido_status' => ['schema_version' => 3, 'availability' => 'available',
+                'snapshot' => ['schema_version' => 3, 'service' => ['state' => ['active']], 'reconciliation' => ['version' => ['private']]]]]]);
+        VpsHealthSample::query()->create(['sampled_at' => now()->addSecond(), 'status' => 'ok', 'issues' => [],
+            'metrics' => ['lido_status' => 'legacy-private-payload']]);
+        $this->actingAs(User::factory()->admin()->create())->getJson('/api/v1/admin/vps-health')
+            ->assertOk()->assertJsonPath('data.latest.metrics.lido_status.availability', 'unavailable')
+            ->assertJsonPath('data.latest.metrics.lido_status.snapshot', null)
+            ->assertJsonPath('data.samples.0.metrics.lido_status.availability', 'unavailable')
+            ->assertJsonPath('data.samples.1.metrics.lido_status.availability', 'unavailable');
+    }
+
     public function test_disk_threshold_warning_is_stored_as_warning(): void
     {
         app(VpsHealthSampleService::class)->record([
