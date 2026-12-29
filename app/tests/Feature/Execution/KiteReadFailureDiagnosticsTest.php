@@ -68,7 +68,7 @@ class KiteReadFailureDiagnosticsTest extends TestCase
             return match (true) {
                 str_ends_with($request->url(), '/portfolio/holdings') => Http::response(['data' => []]),
                 str_ends_with($request->url(), '/portfolio/positions') => Http::response(['message' => 'private detail'], 503),
-                str_ends_with($request->url(), '/user/margins/equity') => Http::response(['data' => ['net' => 100]]),
+                str_ends_with($request->url(), '/user/margins/equity') => Http::response(['data' => ['available' => ['live_balance' => 100], 'net' => 100]]),
                 default => Http::response([], 404),
             };
         });
@@ -92,7 +92,7 @@ class KiteReadFailureDiagnosticsTest extends TestCase
             return match (true) {
                 str_ends_with($request->url(), '/portfolio/holdings') => Http::response(['data' => []]),
                 str_ends_with($request->url(), '/portfolio/positions') => Http::response(['data' => ['net' => []]]),
-                str_ends_with($request->url(), '/user/margins/equity') => Http::response(['data' => ['net' => 100]]),
+                str_ends_with($request->url(), '/user/margins/equity') => Http::response(['data' => ['available' => ['live_balance' => 100], 'net' => 100]]),
                 default => Http::response([], 404),
             };
         });
@@ -119,7 +119,7 @@ class KiteReadFailureDiagnosticsTest extends TestCase
                 return Http::response(['data' => ['net' => []]]);
             }
             if (str_ends_with($request->url(), '/portfolio/holdings')) return Http::response(['data' => []]);
-            if (str_ends_with($request->url(), '/user/margins/equity')) return Http::response(['data' => ['net' => 100]]);
+            if (str_ends_with($request->url(), '/user/margins/equity')) return Http::response(['data' => ['available' => ['live_balance' => 100], 'net' => 100]]);
             return Http::response([], 404);
         });
 
@@ -142,7 +142,7 @@ class KiteReadFailureDiagnosticsTest extends TestCase
             return match (true) {
                 str_ends_with($request->url(), '/portfolio/holdings') => Http::response(['data' => []]),
                 str_ends_with($request->url(), '/portfolio/positions') => Http::response(['data' => ['net' => []]]),
-                str_ends_with($request->url(), '/user/margins/equity') => Http::response(['data' => ['net' => 100]]),
+                str_ends_with($request->url(), '/user/margins/equity') => Http::response(['data' => ['available' => ['live_balance' => 100], 'net' => 100]]),
                 default => Http::response([], 404),
             };
         });
@@ -178,7 +178,7 @@ class KiteReadFailureDiagnosticsTest extends TestCase
                 str_ends_with($request->url(), '/portfolio/positions') => Http::response(['data' => ['net' => [
                     ['tradingsymbol' => 'ABC', 'exchange' => 'NSE', 'quantity' => -2],
                 ]]]),
-                str_ends_with($request->url(), '/user/margins/equity') => Http::response(['data' => ['net' => 100]]),
+                str_ends_with($request->url(), '/user/margins/equity') => Http::response(['data' => ['available' => ['live_balance' => 100], 'net' => 100]]),
                 default => Http::response([], 404),
             };
         });

@@ -99,6 +99,19 @@ class KiteReadOnlySmokeTest extends TestCase
         Http::assertNotSent(fn ($request) => $request->url() === 'https://api.kite.trade/user/margins/equity');
     }
 
+    public function test_net_and_collateral_without_live_balance_cannot_qualify_funds_or_smoke(): void
+    {
+        $user = $this->connectedUser();
+        Http::fake([
+            'https://api.kite.trade/portfolio/holdings' => Http::response(['status' => 'success', 'data' => []]),
+            'https://api.kite.trade/portfolio/positions' => Http::response(['status' => 'success', 'data' => ['net' => []]]),
+            'https://api.kite.trade/user/margins/equity' => Http::response(['status' => 'success', 'data' => ['net' => 10000, 'available' => ['collateral' => 10000]]]),
+        ]);
+        $this->assertNull(app(KiteBrokerGateway::class)->availableEquityFunds($user->id));
+        $this->artisan('stox:kite-read-only-smoke', ['user_id' => $user->id])->expectsOutputToContain('"passed":false')->assertFailed();
+        Http::assertSentCount(4);
+    }
+
     public function test_nonofficial_configuration_stops_before_provider_requests(): void
     {
         $user = $this->connectedUser();

@@ -122,13 +122,13 @@ class KiteBrokerGateway implements BrokerGateway
             $this->logReadFailure('user/margins/equity', 'schema', $response->status());
             return null;
         }
-        $value = data_get($data, 'available.live_balance', $data['net'] ?? null);
-        if (! $this->isFiniteNumeric($value)) {
+        $value = KiteAvailableEquityFunds::liveBalance($data);
+        if ($value === null) {
             $this->logReadFailure('user/margins/equity', 'schema', $response->status());
             return null;
         }
 
-        return max(0.0, (float) $value);
+        return $value;
     }
 
     public function liveQuote(int $userId, Stock $stock): ?float
