@@ -3,6 +3,7 @@ import { Save, Trash2, X } from 'lucide-react';
 import { useLocation } from 'react-router-dom';
 import api, { getApiErrorMessage } from '../api';
 import { usePortfolio } from '../context/PortfolioContext';
+import { isLocalSellLocation } from '../utils/localSellActivity';
 import { showToast } from '../toast';
 
 export function contextFromPath(pathname) {
@@ -11,7 +12,9 @@ export function contextFromPath(pathname) {
 }
 
 export default function ContextualNotesContent({ onClose, headingId = 'lido-context-notes-title' }) {
-    const { pathname } = useLocation();
+    const location = useLocation();
+    const { pathname } = location;
+    const localSell = isLocalSellLocation(location);
     const { activePortfolio } = usePortfolio();
     const [note, setNote] = useState(null);
     const [body, setBody] = useState('');
@@ -50,7 +53,7 @@ export default function ContextualNotesContent({ onClose, headingId = 'lido-cont
 
     const beginOperation = () => {
         const scope = scopeStateRef.current;
-        if (!scope.mounted || scope.identity !== scopeIdentity) return null;
+        if (localSell || !scope.mounted || scope.identity !== scopeIdentity) return null;
 
         const operation = {
             scope,
@@ -99,8 +102,9 @@ export default function ContextualNotesContent({ onClose, headingId = 'lido-cont
     }, [activePortfolio?.id, contextKey]);
 
     useEffect(() => {
-        load();
-    }, [load]);
+        if (!localSell) load();
+        return () => { requestIdRef.current += 1; };
+    }, [load, localSell]);
 
     const save = async () => {
         const operation = beginOperation();
@@ -151,6 +155,14 @@ export default function ContextualNotesContent({ onClose, headingId = 'lido-cont
             }
         }
     };
+
+    if (localSell) return <>
+        <div className="lido-context-notes-header">
+            <h2 id={headingId} className="fw-semibold">Notes</h2>
+            <button type="button" className="lido-icon-action" aria-label="Close notes" onClick={onClose}><X size={16} /></button>
+        </div>
+        <p role="status">Contextual notes are paused while preparing this sale. Transaction notes remain available in the form.</p>
+    </>;
 
     return (
         <>

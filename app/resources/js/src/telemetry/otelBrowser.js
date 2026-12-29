@@ -3,7 +3,7 @@ import { SpanStatusCode } from '@opentelemetry/api';
 import { XMLHttpRequestInstrumentation } from '@opentelemetry/instrumentation-xml-http-request';
 import { FetchInstrumentation } from '@opentelemetry/instrumentation-fetch';
 import { resourceFromAttributes } from '@opentelemetry/resources';
-import { BatchSpanProcessor } from '@opentelemetry/sdk-trace-base';
+import { saleAwareSpanProcessor } from './saleAwareSpanProcessor';
 import { WebTracerProvider } from '@opentelemetry/sdk-trace-web';
 
 let registered = false;
@@ -108,7 +108,7 @@ export function registerBrowserOpenTelemetry() {
                     || 'local',
                 'deployment.environment.name': import.meta.env.VITE_LIDO_TELEMETRY_ENVIRONMENT || 'production',
             }),
-            spanProcessors: [new BatchSpanProcessor(safeExporter)],
+            spanProcessors: [saleAwareSpanProcessor(safeExporter)],
         });
 
         provider.register();

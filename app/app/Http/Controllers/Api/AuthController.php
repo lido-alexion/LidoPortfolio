@@ -162,6 +162,38 @@ class AuthController extends Controller
         return $payload;
     }
 
+    public function resumeSell(Request $request): JsonResponse
+    {
+        // Cookie/session workflow only. Tokens have a different usage/expiry
+        // contract and must not silently substitute for browser authentication.
+        abort_if($request->bearerToken() !== null, 400, 'Browser session required.');
+        $user = $request->user();
+        abort_if($user->is_admin, 403, 'An investor account is required.');
+
+        $validated = $request->validate(['shell_diagnostic' => ['nullable', 'string', 'max:12000']]);
+        if (! empty($validated['shell_diagnostic'])) {
+            try {
+                $diagnostic = json_decode(\Illuminate\Support\Facades\Crypt::decryptString($validated['shell_diagnostic']), true, flags: JSON_THROW_ON_ERROR);
+                if (($diagnostic['purpose'] ?? null) !== 'sell-shell-failure-v1'
+                    || ! is_int($diagnostic['expires'] ?? null) || $diagnostic['expires'] < time()) {
+                    throw new \UnexpectedValueException;
+                }
+            } catch (\Throwable) {
+                throw ValidationException::withMessages(['shell_diagnostic' => 'This diagnostic expired or is invalid. Retry the sale page to obtain a new report.']);
+            }
+            app(\App\Services\PortfolioLoggerService::class)->api('error', $diagnostic['message'], [
+                'exception' => $diagnostic['type'], 'file' => $diagnostic['file'], 'line' => $diagnostic['line'],
+                'deferred_from' => 'sell-shell',
+            ]);
+        }
+
+        return response()->json([
+            'user' => $this->userPayload($user),
+            'portfolios' => $this->portfolios->listForUser($user),
+            'token' => $request->session()->token(),
+        ])->header('Cache-Control', 'no-store, private');
+    }
+
     public function csrfToken(Request $request): JsonResponse
     {
         return response()->json(['token' => $request->session()->token()]);

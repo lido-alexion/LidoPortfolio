@@ -1,5 +1,6 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import api from '../api';
+import { isLocalSellOpen } from '../utils/localSellActivity';
 import { tosData } from '../utils/tosEnvelope';
 import { PORTFOLIO_CHANGED } from '../utils/portfolioEvents';
 import { useLocation } from 'react-router-dom';
@@ -17,6 +18,7 @@ export function KiteConnectionProvider({ user, children }) {
     const [state, setState] = useState('loading');
 
     const refresh = useCallback(async () => {
+        if (isLocalSellOpen()) return null;
         setState('loading');
         try {
             const response = await api.get('/v1/broker/status', { skipErrorToast: true });

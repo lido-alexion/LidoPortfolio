@@ -85,3 +85,14 @@ it('marks retry identity non-durable when sessionStorage is absent', () => {
         else delete globalThis.sessionStorage;
     }
 });
+
+it('stores an immutable exact payload for a reload retry, including date and notes', () => {
+    const payload = { stock_id: 42, type: 'sell', owner_key: 'strategy:9', quantity: 2, price: 100, notes: 'Original', transaction_date: '2026-12-28' };
+    const first = identity.getOrCreateTransactionRequest(7, 11, payload, { localSellId: 'test' });
+    payload.notes = 'Edited';
+    const retry = identity.getPendingTransactionRequest(7, 11);
+    expect(retry.key).toBe(first.key);
+    expect(retry.payload.notes).toBe('Original');
+    expect(identity.getOrCreateTransactionRequest(7, 11, payload)).toMatchObject({ blocked: true });
+    expect(identity.getOrCreateTransactionRequest(7, 11, retry.payload).key).toBe(first.key);
+});
