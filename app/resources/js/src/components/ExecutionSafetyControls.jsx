@@ -2,20 +2,23 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, KeyRound, RotateCcw, ShieldCheck, Unplug, XOctagon } from 'lucide-react';
 import api, { getApiErrorMessage } from '../api';
 import { showToast } from '../toast';
+import { useLocation } from 'react-router-dom';
+import { isLocalSellLocation, isLocalSellOpen } from '../utils/localSellActivity';
 
 export default function ExecutionSafetyControls({ user }) {
+    const localSale = isLocalSellLocation(useLocation());
     const [state, setState] = useState(null);
     const [busy, setBusy] = useState(false);
 
     const load = useCallback(async () => {
-        if (!user || user.is_admin) return;
+        if (!user || user.is_admin || localSale || isLocalSellOpen()) return;
         try {
             const response = await api.get('/v1/execution/state');
             setState(response.data?.data || null);
         } catch {
             setState(null);
         }
-    }, [user]);
+    }, [user, localSale]);
 
     useEffect(() => {
         load();
@@ -23,10 +26,10 @@ export default function ExecutionSafetyControls({ user }) {
         return () => window.clearInterval(timer);
     }, [load]);
 
-    if (!user || user.is_admin || !state) return null;
+    if (!user || user.is_admin || (!state && !localSale)) return null;
 
-    const halted = state.execution_state === 'emergency_halt';
-    const executionCodeLabel = state.execution_code_label || 'StoX execution code — Authenticator app';
+    const halted = state?.execution_state === 'emergency_halt';
+    const executionCodeLabel = state?.execution_code_label || 'StoX execution code — Authenticator app';
 
     const emergencyDisconnect = async () => {
         if (!window.confirm('Enter Emergency Halt and disconnect Kite? New StoX broker orders will be blocked.')) return;
@@ -80,10 +83,10 @@ export default function ExecutionSafetyControls({ user }) {
         <div className={`lido-execution-safety ${halted ? 'is-halted' : 'is-normal'}`} aria-live="polite">
             <span
                 className="lido-execution-safety-state"
-                title={halted ? 'Emergency Halt is active' : 'Execution state is normal'}
+                title={localSale ? 'Execution status is not refreshed during this sale. Emergency controls remain available.' : (halted ? 'Emergency Halt is active' : 'Execution state is normal')}
             >
                 {halted ? <AlertTriangle size={16} aria-hidden="true" /> : <ShieldCheck size={16} aria-hidden="true" />}
-                <span className="lido-execution-safety-state-label">{halted ? 'Emergency Halt' : 'Normal'}</span>
+                <span className="lido-execution-safety-state-label">{!state ? 'Status not loaded' : localSale ? (halted ? 'Last known: Emergency Halt' : 'Last known: Normal') : (halted ? 'Emergency Halt' : 'Normal')}</span>
             </span>
             {halted && (
                 <>

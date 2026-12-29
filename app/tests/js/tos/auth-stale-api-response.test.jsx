@@ -36,3 +36,222 @@ it.each([401, 419])('does not run stale %s response recovery or retry after iden
     expect(unauthorized).not.toHaveBeenCalled();
     window.removeEventListener('portfolio-unauthorized', unauthorized);
 });
+
+it.each(['portfolio', 'account'])('refuses to retarget a Sell POST after a synchronous %s switch', async (scope) => {
+    setAuthSessionUserId(7);
+    sessionStorage.setItem('portfolio_active_id', '1');
+    const adapter = vi.fn();
+    const request = api.post('/transactions', { type: 'sell', quantity: 1 }, {
+        expectedScope: { userId: 7, portfolioId: 1 }, adapter,
+    });
+    if (scope === 'portfolio') sessionStorage.setItem('portfolio_active_id', '2');
+    else setAuthSessionUserId(8);
+    await expect(request).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+    expect(adapter).not.toHaveBeenCalled();
+});
+
+it('preserves normal identity, profile and CSRF headers on a scoped Sell submission', async () => {
+    setAuthSessionUserId(7);
+    sessionStorage.setItem('portfolio_active_id', '1');
+    let sent;
+    await api.post('/transactions', { type: 'sell', quantity: 1 }, {
+        expectedScope: { userId: 7, portfolioId: 1 }, headers: { 'Idempotency-Key': 'scoped-retry-123456' },
+        adapter: async (config) => { sent = config; return { config, status: 201, data: { data: { id: 1 } }, headers: {} }; },
+    });
+    expect(sent.headers['X-Profile-Id']).toBe('1');
+    expect(sent.headers['X-Stox-Auth-User']).toBe('7');
+    expect(sent.headers['X-CSRF-TOKEN']).toBe('test-csrf');
+    expect(sent.headers['Idempotency-Key']).toBe('scoped-retry-123456');
+});
+
+it.each([401, 419, 404])('sale %s requires explicit recovery without bootstrap GET or transaction retry', async (status) => {
+    const { pauseForLocalSell } = await import('../../../resources/js/src/utils/localSellActivity');
+    const { outstandingOperationWork } = await import('../../../resources/js/src/utils/operationRequests');
+    const release = pauseForLocalSell('recovery');
+    const recovery = vi.fn();
+    const ensure = vi.spyOn(csrf, 'ensureCsrfCookie');
+    window.addEventListener('local-sell-recovery-required', recovery);
+    setAuthSessionUserId(7);
+    const originalAdapter = api.defaults.adapter;
+    const reports = vi.fn(async config => ({ config, status: 202, data: {}, headers: {} }));
+    api.defaults.adapter = reports;
+    const adapter = vi.fn(async config => {
+        throw new axios.AxiosError('requires recovery', undefined, config, null, { status, data: {}, headers: {}, config });
+    });
+    try {
+        await expect(api.post('/transactions', { type: 'sell', notes: 'exact payload' }, {
+            sellOperation: true, adapter,
+        })).rejects.toMatchObject({ response: { status } });
+        expect(adapter).toHaveBeenCalledTimes(1);
+        expect(ensure).not.toHaveBeenCalled();
+        expect(recovery).toHaveBeenCalledTimes(1);
+        await vi.waitFor(() => expect(outstandingOperationWork()).toBe(0));
+        expect(reports).toHaveBeenCalledTimes(1);
+        expect(reports.mock.calls[0][0].url).toBe('/ops/api-failures');
+        const read = vi.fn();
+        await expect(api.get('/guided-tour', { adapter: read })).rejects.toMatchObject({ code: 'ERR_CANCELED' });
+        expect(read).not.toHaveBeenCalled();
+    } finally { api.defaults.adapter = originalAdapter; release(); window.removeEventListener('local-sell-recovery-required', recovery); }
+});
+
+it.each(['/ops/api-failures', '/ops/browser-errors', '/logs/frontend', '/telemetry/route-view'])
+('tracks %s as an application write rather than a collector export', async path => {
+    const { outstandingOperationWork, outstandingDiagnosticWork } = await import('../../../resources/js/src/utils/operationRequests');
+    const { createLocalSellDraft } = await import('../../../resources/js/src/utils/localSellActivity');
+    let complete;
+    const adapter = vi.fn(config => new Promise(resolve => {
+        complete = () => resolve({ config, status: 202, data: {}, headers: {} });
+    }));
+    const request = api.post(path, { synthetic: true }, { adapter });
+    await vi.waitFor(() => expect(adapter).toHaveBeenCalledTimes(1));
+    try {
+        expect(outstandingOperationWork()).toBe(1);
+        expect(outstandingDiagnosticWork()).toBe(0);
+        expect(createLocalSellDraft({}, 7, 1)).toBeNull();
+    } finally { complete(); await request; }
+    expect(outstandingOperationWork()).toBe(0);
+});
+
+it.each([500, null])('defers a late earlier GET failure (%s) through Sell and delivers it after Finish', async status => {
+    const { pauseForLocalSell, createLocalSellDraft } = await import('../../../resources/js/src/utils/localSellActivity');
+    const { outstandingOperationWork } = await import('../../../resources/js/src/utils/operationRequests');
+    setAuthSessionUserId(7);
+    const originalAdapter = api.defaults.adapter;
+    let fail;
+    const reports = vi.fn(async config => ({ config, status: 202, data: {}, headers: {} }));
+    api.defaults.adapter = reports;
+    const read = api.get('/holdings', { skipErrorToast: true, adapter: config => new Promise((resolve, reject) => {
+        fail = () => reject(new axios.AxiosError('delayed failure', undefined, config, null,
+            status ? { status, data: {}, headers: {}, config } : undefined));
+    }) });
+    const rejected = expect(read).rejects.toMatchObject({ message: 'delayed failure' });
+    await vi.waitFor(() => expect(fail).toBeTypeOf('function'));
+    expect(createLocalSellDraft({}, 7, 1)).toBeNull();
+    const release = pauseForLocalSell('history-entry');
+    try {
+        fail(); await rejected;
+        expect(outstandingOperationWork()).toBe(0);
+        expect(reports).not.toHaveBeenCalled();
+        release();
+        await vi.waitFor(() => expect(reports).toHaveBeenCalledTimes(1));
+        expect(reports.mock.calls[0][0].url).toBe('/ops/api-failures');
+        expect(JSON.parse(reports.mock.calls[0][0].data)).toMatchObject({ endpoint: '/api/holdings', status });
+        await vi.waitFor(() => expect(outstandingOperationWork()).toBe(0));
+    } finally { release(); api.defaults.adapter = originalAdapter; }
+});
+
+it('pauses a deferred Axios batch again on history entry and never sends it under a different identity', async () => {
+    const { pauseForLocalSell } = await import('../../../resources/js/src/utils/localSellActivity');
+    const { outstandingOperationWork } = await import('../../../resources/js/src/utils/operationRequests');
+    setAuthSessionUserId(7);
+    const originalAdapter = api.defaults.adapter;
+    const failures = [];
+    const reads = ['/holdings', '/stocks'].map(url => {
+        const read = api.get(url, { skipErrorToast: true, adapter: config => new Promise((resolve, reject) => {
+            failures.push(() => reject(new axios.AxiosError('failure', undefined, config, null, { status: 500, data: {}, headers: {}, config })));
+        }) });
+        return expect(read).rejects.toMatchObject({ message: 'failure' });
+    });
+    await vi.waitFor(() => expect(failures).toHaveLength(2));
+    let complete;
+    api.defaults.adapter = vi.fn(config => new Promise(resolve => {
+        complete = () => resolve({ config, status: 202, data: {}, headers: {} });
+    }));
+    const reports = api.defaults.adapter;
+    const release = pauseForLocalSell('first');
+    let releaseAgain = () => {};
+    try {
+        failures.forEach(fail => fail()); await Promise.all(reads);
+        expect(reports).not.toHaveBeenCalled();
+        release();
+        await vi.waitFor(() => expect(reports).toHaveBeenCalledTimes(1));
+        expect(outstandingOperationWork()).toBe(0);
+        releaseAgain = pauseForLocalSell('second');
+        complete();
+        await vi.waitFor(() => expect(outstandingOperationWork()).toBe(0));
+        expect(reports).toHaveBeenCalledTimes(1);
+        setAuthSessionUserId(8);
+        releaseAgain();
+        await new Promise(resolve => setTimeout(resolve, 0));
+        expect(reports).toHaveBeenCalledTimes(1);
+    } finally { release(); releaseAgain(); api.defaults.adapter = originalAdapter; }
+});
+
+it('rechecks Sell at Axios diagnostic dispatch and retains a report cancelled before the adapter', async () => {
+    const { pauseForLocalSell } = await import('../../../resources/js/src/utils/localSellActivity');
+    const { outstandingOperationWork } = await import('../../../resources/js/src/utils/operationRequests');
+    setAuthSessionUserId(7);
+    const originalAdapter = api.defaults.adapter;
+    const reports = vi.fn(async config => ({ config, status: 202, data: {}, headers: {} }));
+    api.defaults.adapter = reports;
+    let release = () => {};
+    const interceptor = api.interceptors.request.use(config => {
+        if (config.deferredFailureIdentity) release = pauseForLocalSell('dispatch-race');
+        return config;
+    });
+    try {
+        await expect(api.get('/holdings', { skipErrorToast: true, adapter: async config => {
+            throw new axios.AxiosError('failure', undefined, config, null, { status: 500, data: {}, headers: {}, config });
+        } })).rejects.toMatchObject({ message: 'failure' });
+        await vi.waitFor(() => expect(outstandingOperationWork()).toBe(0));
+        expect(reports).not.toHaveBeenCalled();
+        api.interceptors.request.eject(interceptor);
+        release();
+        await vi.waitFor(() => expect(reports).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(outstandingOperationWork()).toBe(0));
+    } finally { api.interceptors.request.eject(interceptor); release(); api.defaults.adapter = originalAdapter; }
+});
+
+it('does not wait for diagnostic transport or replace the original GET error', async () => {
+    const { outstandingOperationWork } = await import('../../../resources/js/src/utils/operationRequests');
+    setAuthSessionUserId(7);
+    const originalAdapter = api.defaults.adapter;
+    let rejectReport;
+    const reports = vi.fn(config => new Promise((resolve, reject) => {
+        rejectReport = () => reject(new axios.AxiosError('report transport failed', undefined, config));
+    }));
+    api.defaults.adapter = reports;
+    try {
+        await expect(api.get('/holdings', { skipErrorToast: true, adapter: async config => {
+            throw new axios.AxiosError('original error', undefined, config, null, { status: 500, data: {}, headers: {}, config });
+        } })).rejects.toMatchObject({ message: 'original error' });
+        await vi.waitFor(() => expect(reports).toHaveBeenCalledTimes(1));
+        // Originating failure has already reached the caller despite this hold.
+        expect(outstandingOperationWork()).toBe(0);
+        rejectReport();
+        await vi.waitFor(() => expect(outstandingOperationWork()).toBe(0));
+        expect(reports).toHaveBeenCalledTimes(1);
+    } finally { api.defaults.adapter = originalAdapter; }
+});
+
+it('resumes a pre-dispatch deferred report if Finish fires before cancellation settles', async () => {
+    const { pauseForLocalSell } = await import('../../../resources/js/src/utils/localSellActivity');
+    const { outstandingOperationWork } = await import('../../../resources/js/src/utils/operationRequests');
+    setAuthSessionUserId(7);
+    const originalAdapter = api.defaults.adapter;
+    const reports = vi.fn(async config => ({ config, status: 202, data: {}, headers: {} }));
+    api.defaults.adapter = reports;
+    let release = () => {};
+    const interceptor = api.interceptors.request.use(config => {
+        if (config.deferredFailureIdentity) {
+            api.interceptors.request.eject(interceptor);
+            release = pauseForLocalSell('brief-history-entry');
+        }
+        return config;
+    });
+    const responseInterceptor = api.interceptors.response.use(undefined, error => {
+        if (error.localSellDeferred) release();
+        return Promise.reject(error);
+    });
+    try {
+        await expect(api.get('/holdings', { skipErrorToast: true, adapter: async config => {
+            throw new axios.AxiosError('failure', undefined, config, null, { status: 500, data: {}, headers: {}, config });
+        } })).rejects.toMatchObject({ message: 'failure' });
+        await vi.waitFor(() => expect(reports).toHaveBeenCalledTimes(1));
+        await vi.waitFor(() => expect(outstandingOperationWork()).toBe(0));
+    } finally {
+        api.interceptors.request.eject(interceptor);
+        api.interceptors.response.eject(responseInterceptor);
+        release(); api.defaults.adapter = originalAdapter;
+    }
+});

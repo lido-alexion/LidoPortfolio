@@ -51,28 +51,31 @@ export function getPendingTransactionRequest(userId, portfolioId) {
     return readPending(key, storage) || (key ? memoryPending.get(key) || null : null);
 }
 
-export function getOrCreateTransactionRequest(userId, portfolioId, payload) {
+export function getOrCreateTransactionRequest(userId, portfolioId, payload, context = null) {
     const key = storageKey(userId, portfolioId);
     if (!key) return { unavailable: true };
     const fingerprint = transactionRequestFingerprint(payload);
     const storage = availableSessionStorage();
     const existing = readPending(key, storage) || memoryPending.get(key);
-    if (existing && existing.fingerprint !== fingerprint) return { blocked: true, fingerprint: existing.fingerprint };
+    if (existing && (existing.fingerprint !== fingerprint
+        || (existing.payload && JSON.stringify(stableValue(existing.payload)) !== JSON.stringify(stableValue(payload))))) return { blocked: true, fingerprint: existing.fingerprint };
     if (existing) return { ...existing, persisted: existing.persisted === true };
 
     const request = {
         key: globalThis.crypto?.randomUUID?.().replaceAll('-', '')
             || `${Date.now()}${Math.random().toString(36).slice(2)}${Math.random().toString(36).slice(2)}`,
         fingerprint,
+        payload: context ? JSON.parse(JSON.stringify(payload)) : undefined,
+        context: context ? JSON.parse(JSON.stringify(context)) : null,
         persisted: false,
     };
     memoryPending.set(key, request);
     if (!storage) return { ...request };
     try {
-        storage.setItem(key, JSON.stringify({ key: request.key, fingerprint }));
+        storage.setItem(key, JSON.stringify({ key: request.key, fingerprint, payload: request.payload, context: request.context }));
         request.persisted = true;
         memoryPending.set(key, request);
-        return { key: request.key, fingerprint, persisted: true };
+        return { ...request, persisted: true };
     } catch {
         memoryPending.set(key, request);
         return { ...request };

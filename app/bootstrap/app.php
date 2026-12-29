@@ -49,6 +49,8 @@ $application = Application::configure(basePath: dirname(__DIR__))
         $middleware->statefulApi();
         // Must run before EncryptCookies and StartSession to select the isolated cookie.
         $middleware->prepend(SelectAuthSessionContext::class);
+        $middleware->prepend(\App\Http\Middleware\ServeLocalSellShell::class);
+        $middleware->prepend(\App\Http\Middleware\ThrottleSellResume::class);
         $middleware->prependToGroup('api', DebugAgentToken::class);
         $middleware->appendToGroup('api', AssignRequestId::class);
         $middleware->appendToGroup('api', EnsureCurrentAuthTransition::class);

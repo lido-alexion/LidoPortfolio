@@ -1,3 +1,5 @@
+import { isLocalSellOpen } from '../utils/localSellActivity';
+import { optionalDiagnosticFetch } from '../utils/operationRequests';
 import { appUrl } from '../appBase';
 
 function randomHex(bytes) {
@@ -52,7 +54,7 @@ export function getTraceparent() {
 }
 
 async function flushRouteView() {
-    if (!isTelemetryEnabled() || !routeState) {
+    if (isLocalSellOpen() || !isTelemetryEnabled() || !routeState) {
         return;
     }
 
@@ -81,7 +83,7 @@ async function flushRouteView() {
         if (traceparent) {
             headers.traceparent = traceparent;
         }
-        await fetch(appUrl('/api/telemetry/route-view'), {
+        await optionalDiagnosticFetch(appUrl('/api/telemetry/route-view'), {
             method: 'POST',
             credentials: 'include',
             headers,
@@ -94,7 +96,7 @@ async function flushRouteView() {
 }
 
 export function recordRouteView(pathname) {
-    if (!isTelemetryEnabled() || !pathname) {
+    if (isLocalSellOpen() || !isTelemetryEnabled() || !pathname) {
         return;
     }
 

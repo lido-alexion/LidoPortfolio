@@ -1,6 +1,8 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import LocalSellAdmission from '../components/LocalSellAdmission';
+import { Link, useNavigate, useLocation } from 'react-router-dom';
 import api from '../api';
+import { outstandingOperationWork, subscribeOperationWork } from '../utils/operationRequests';
 import { usePortfolio } from '../context/PortfolioContext';
 import { useAuth } from '../context/AuthContext';
 import { getActivePortfolioId } from '../portfolio/activePortfolioStorage';
@@ -10,6 +12,8 @@ import AnalyseStockButton from '../components/AnalyseStockButton';
 import { DataTableColumnMenu, DataTableView, useDataTableController } from '../components/DataTable';
 import SegmentToggle from '../components/SegmentToggle';
 import { formatTransactionDateDisplay } from '../utils/transactionDate';
+import { localSellPath, createLocalSellDraft, resolveLocalSellId } from '../utils/localSellActivity';
+import LocalSellHoldingsSnapshot from '../components/LocalSellHoldingsSnapshot';
 import { buildSellPrefillFromHolding } from '../utils/sellTransactionPrefill';
 import {
     holdingOwnershipLabel,
@@ -112,7 +116,7 @@ function InvestedTransactionsIcon() {
     );
 }
 
-function buildHoldingsColumns(complex, handleSell, handleCorporateAction, handleAdopt, protectionCtx) {
+function buildHoldingsColumns(complex, handleSell, handleCorporateAction, handleAdopt, protectionCtx, sellBusy) {
     return [
         {
             id: 'stock',
@@ -454,6 +458,8 @@ function buildHoldingsColumns(complex, handleSell, handleCorporateAction, handle
                 return (
                     <ComboButton
                         label="Sell"
+                        disabled={sellBusy}
+                        title={sellBusy ? 'Waiting for account requests to settle' : undefined}
                         variant={belowTrailingStop ? 'danger' : 'outline-danger'}
                         onPrimaryClick={() => handleSell(row.original)}
                         menuItems={[
@@ -482,6 +488,14 @@ function buildHoldingsColumns(complex, handleSell, handleCorporateAction, handle
 }
 
 export default function HoldingsPage() {
+    const location = useLocation();
+    const sale = useRef(resolveLocalSellId(location));
+    if (location.state?.localSellExit) sale.current = null;
+    if (location.state?.localSellReturnId) sale.current = location.state.localSellReturnId;
+    return sale.current ? <LocalSellAdmission key={sale.current} id={sale.current}><LocalSellHoldingsSnapshot id={sale.current} /></LocalSellAdmission> : <LiveHoldingsPage />;
+}
+
+function LiveHoldingsPage() {
     const navigate = useNavigate();
     const { activePortfolio, activePortfolioId } = usePortfolio();
     const { user } = useAuth();
@@ -568,14 +582,17 @@ export default function HoldingsPage() {
         setAdoptHolding(null); setAdoptDialogSession(null); setAdoptStrategies([]); setAdoptStrategyId(''); setAdoptBusy(false); setAdoptError('');
     }, []);
 
+    const sellBusy = useSyncExternalStore(subscribeOperationWork, outstandingOperationWork) > 0;
     const handleSell = useCallback((holding) => {
-        if (!currentScope()) return;
+        if (!currentScope() || loading || outstandingOperationWork() > 0) return;
         const prefill = buildSellPrefillFromHolding(holding);
         if (!prefill) {
             return;
         }
-        navigate('/transactions', { state: { sellPrefill: prefill } });
-    }, [currentScope, navigate]);
+        const localSellId = createLocalSellDraft(prefill, user.id, activePortfolioId, holdings);
+        if (!localSellId) return;
+        navigate(localSellPath('/transactions', localSellId), { state: { localSellId } });
+    }, [currentScope, navigate, loading, user?.id, activePortfolioId, holdings]);
 
     const handleViewModeChange = useCallback((mode) => {
         setViewMode(mode);
@@ -771,12 +788,12 @@ export default function HoldingsPage() {
     }), [executionMode, protectionByHoldingId, openProtectionPrompt, holdings]);
 
     const complexColumns = useMemo(
-        () => buildHoldingsColumns(true, handleSell, handleCorporateAction, handleAdopt, protectionCtx),
-        [handleSell, handleCorporateAction, handleAdopt, protectionCtx],
+        () => buildHoldingsColumns(true, handleSell, handleCorporateAction, handleAdopt, protectionCtx, sellBusy),
+        [handleSell, handleCorporateAction, handleAdopt, protectionCtx, sellBusy],
     );
     const simpleColumns = useMemo(
-        () => buildHoldingsColumns(false, handleSell, handleCorporateAction, handleAdopt, protectionCtx),
-        [handleSell, handleCorporateAction, handleAdopt, protectionCtx],
+        () => buildHoldingsColumns(false, handleSell, handleCorporateAction, handleAdopt, protectionCtx, sellBusy),
+        [handleSell, handleCorporateAction, handleAdopt, protectionCtx, sellBusy],
     );
 
     const sharedTableProps = useMemo(() => ({
