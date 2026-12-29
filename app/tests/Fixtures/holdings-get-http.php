@@ -4,6 +4,7 @@ require __DIR__.'/HoldingsGetDiagnostics.php';
 
 $phase = 'host-guard';
 $exception = 'none';
+$statement = 'unknown';
 try {
     require __DIR__.'/holdings-get-ci-guard.php';
     assertHoldingsGetHostedEnvironment();
@@ -27,11 +28,8 @@ try {
     // Passive exception observation only: no stop(), false return, replacement,
     // query hook or timing gate. Laravel's normal report/render paths still run.
     $app->make(\Illuminate\Contracts\Debug\ExceptionHandler::class)->reportable(
-        function (\Throwable $error) use (&$exception): void {
-            $category = \Tests\Fixtures\HoldingsGetDiagnostics::exceptionCategory($error);
-            if ($exception !== 'owner-duplicate') {
-                $exception = $category;
-            }
+        function (\Throwable $error) use (&$exception, &$statement): void {
+            \Tests\Fixtures\HoldingsGetDiagnostics::observe($error, $exception, $statement);
         }
     );
     config(['api_failure_reporting.enabled' => false]);
@@ -67,6 +65,7 @@ try {
         'data' => $response->getStatusCode() === 200 ? ($body['data'] ?? null) : null,
         'connection' => (int) $db->selectOne('SELECT CONNECTION_ID() AS id')->id,
         'exception' => $exception,
+        'statement' => $statement,
         'phase' => 'complete',
     ];
     $phase = 'terminate';
@@ -76,6 +75,7 @@ try {
     // Only this fixed diagnostic envelope reaches the parent on launcher failure.
     // Nonzero exit preserves the parent's existing failure assertion.
     echo json_encode(['phase' => $phase,
-        'exception' => \Tests\Fixtures\HoldingsGetDiagnostics::exceptionCategory($error)]);
+        'exception' => \Tests\Fixtures\HoldingsGetDiagnostics::exceptionCategory($error),
+        'statement' => \Tests\Fixtures\HoldingsGetDiagnostics::statementCategory($error)]);
     exit(1);
 }

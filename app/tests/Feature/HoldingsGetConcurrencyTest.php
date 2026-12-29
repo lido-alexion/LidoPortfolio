@@ -310,11 +310,7 @@ class HoldingsGetConcurrencyTest extends TestCase
                     $this->diagnostics->worker($slot, 'pending', 'none', 'unknown');
                     continue;
                 }
-                $row = json_decode(trim($process->getOutput()), true);
-                $row = is_array($row) ? $row : [];
-                $this->diagnostics->worker($slot,
-                    ! $process->isSuccessful() ? 'process-failed' : ($row['status'] ?? 'invalid-output'),
-                    $row['exception'] ?? 'other', $row['phase'] ?? 'unknown');
+                $this->diagnostics->workerOutput($slot, $process->getOutput(), $process->isSuccessful());
             } catch (\Throwable) {
                 // Diagnostic collection must never replace a process/test failure.
                 $this->diagnostics->worker($slot, 'process-failed', 'other', 'unknown');

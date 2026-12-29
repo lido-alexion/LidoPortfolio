@@ -2,6 +2,8 @@
 
 namespace Tests\Fixtures;
 
+require_once __DIR__.'/HoldingsGetStatementCategory.php';
+
 /**
  * Test-only disclosure boundary. All public text is assembled from finite enums;
  * never pass exception text, query text, row data or subprocess output to publish().
@@ -12,6 +14,8 @@ namespace Tests\Fixtures;
 final class HoldingsGetDiagnostics
 {
     public const LIMIT = 48;
+    public const MAX_WORKER_BYTES = 1048576;
+    private const STATEMENTS = ['holdings-insert', 'holdings-update', 'holdings-delete', 'profile-admission', 'unknown'];
     private const STAGES = ['host-guard', 'bootstrap', 'connection-guard', 'schema-preflight',
         'fixtures', 'serial-transactions', 'serial-holdings', 'serial-invariant', 'gate-setup',
         'workers-ready', 'barrier', 'worker-result', 'ledger-invariant', 'foreign-invariant',
@@ -36,7 +40,7 @@ final class HoldingsGetDiagnostics
         $this->publish('enter');
     }
 
-    public function worker(int $slot, mixed $status, mixed $exception, mixed $phase = 'complete'): void
+    public function worker(int $slot, mixed $status, mixed $exception, mixed $phase = 'complete', mixed $statement = 'unknown'): void
     {
         if (! in_array($slot, [0, 1], true)) {
             return;
@@ -45,7 +49,45 @@ final class HoldingsGetDiagnostics
             'http' => is_int($status) ? self::httpCategory($status) : self::allowed($status, self::HTTP),
             'exception' => self::allowed($exception, self::EXCEPTIONS),
             'phase' => self::allowed($phase, self::WORKER_STAGES),
+            'statement' => self::allowed($statement, self::STATEMENTS),
         ];
+    }
+
+    /** Bounded supplemental decoding only; canonical response assertions are unchanged. */
+    public function workerOutput(int $slot, mixed $output, bool $successful): void
+    {
+        $row = is_string($output) && strlen($output) <= self::MAX_WORKER_BYTES
+            ? json_decode($output, true, 32) : null;
+        $row = is_array($row) ? $row : [];
+        $this->worker($slot, ! $successful ? 'process-failed' : ($row['status'] ?? 'invalid-output'),
+            $row['exception'] ?? 'other', $row['phase'] ?? 'unknown', $row['statement'] ?? 'unknown');
+    }
+
+    /** Keep the selected exception and statement paired, including duplicate priority. */
+    public static function observe(\Throwable $error, string &$exception, string &$statement): void
+    {
+        try {
+            if ($exception === 'owner-duplicate') {
+                return;
+            }
+            $category = self::exceptionCategory($error);
+            // Statement observation can fail independently of error classification.
+            $shape = self::statementCategory($error);
+            $exception = $category;
+            $statement = $shape;
+        } catch (\Throwable) {
+            // Never replace the original Throwable or interfere with report/render.
+        }
+    }
+
+    public static function statementCategory(\Throwable $error): string
+    {
+        try {
+            return $error instanceof \Illuminate\Database\QueryException
+                ? HoldingsGetStatementCategory::classify($error->getSql()) : 'unknown';
+        } catch (\Throwable) {
+            return 'unknown';
+        }
     }
 
     public function waits(array $phases): void
@@ -99,12 +141,13 @@ final class HoldingsGetDiagnostics
             $fields['worker'.$slot] = self::allowed($row['http'] ?? 'pending', self::HTTP);
             $fields['phase'.$slot] = self::allowed($row['phase'] ?? 'unknown', self::WORKER_STAGES);
             $fields['exception'.$slot] = self::allowed($row['exception'] ?? 'none', self::EXCEPTIONS);
+            $fields['statement'.$slot] = self::allowed($row['statement'] ?? 'unknown', self::STATEMENTS);
         }
         $parts = [];
         foreach ($fields as $key => $value) {
             $parts[] = $key.'='.$value;
         }
-        return '- H509-v1 '.implode(' ', $parts)."\n";
+        return '- H509-v2 '.implode(' ', $parts)."\n";
     }
 
     public static function httpCategory(int $status): string
