@@ -5,23 +5,25 @@ namespace App\Http\Controllers\Api;
 use App\Http\Controllers\Controller;
 use App\Models\Holding;
 use App\Services\HoldingPresentationService;
-use App\Services\HoldingsCalculationService;
+use App\Services\HoldingSellVenueService;
 use App\Services\Ownership\HoldingAdoptionService;
+use App\Services\StockQuoteService;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 
 class HoldingController extends Controller
 {
     public function __construct(
-        protected HoldingsCalculationService $holdings,
         protected HoldingPresentationService $presentation,
         protected HoldingAdoptionService $adoption,
+        protected HoldingSellVenueService $sellVenue,
+        protected StockQuoteService $quotes,
     ) {}
 
     public function index(Request $request): JsonResponse
     {
         $profile = \activePortfolio();
-        $this->holdings->recalculateForProfile($profile);
+        // Financial write paths maintain holdings; navigation must never replay writes.
 
         $holdings = $profile
             ->holdings()
@@ -30,7 +32,10 @@ class HoldingController extends Controller
             ->get();
 
         $data = $holdings->map(
-            fn ($holding) => $this->presentation->enrichHolding($profile, $holding),
+            fn ($holding) => [...$this->presentation->enrichHolding($profile, $holding),
+                'sell_venue' => $this->sellVenue->forHolding($holding),
+                'sell_price' => $this->quotes->latestCloseOrNull((int) $holding->stock_id)
+                    ?? $holding->stock?->metrics?->latest_close],
         )->values();
 
         return response()->json(['data' => $data]);

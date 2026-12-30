@@ -164,5 +164,7 @@ class HoldingsOwnershipPresentationTest extends TestCase
             'source' => Transaction::SOURCE_MANUAL,
             'owner_key' => $ownerKey,
         ]);
+        // Arrange the write-side derived holding; GET no longer materializes data.
+        app(\App\Services\HoldingsCalculationService::class)->recalculateForProfileStock($profile, $stock);
     }
 }

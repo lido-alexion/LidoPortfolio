@@ -186,7 +186,7 @@ it('guards synchronous storage changes, preserves same-scope navigation, and sco
     baseApi(); const view = mount(); await screen.findByText('AAA');
     fireEvent.click(screen.getByRole('button', { name: 'Sell', exact: true }));
     const sellLocation = screen.getByText(/\/transactions:/).textContent;
-    expect(JSON.parse(sellLocation.slice(sellLocation.indexOf(':') + 1))).toEqual({ sellPrefill: { stock: { id: 11, symbol: 'AAA', name: 'AAA Ltd', exchange: 'NSE' }, quantity: 4, price: 14, owner_key: null, strategy_id: null } });
+    expect(JSON.parse(sellLocation.slice(sellLocation.indexOf(':') + 1))).toEqual({ sellPrefill: { stock: { id: 11, symbol: 'AAA', name: 'AAA Ltd', exchange: 'NSE', is_dual_listed: false }, quantity: 4, price: 14, owner_key: null, strategy_id: null, execution_exchange: 'NSE', venue_status: 'unknown' } });
     fireEvent.click(screen.getByRole('button', { name: 'Split/Bonus' }));
     const corporateActionLocation = screen.getByText(/\/corporate-action:/).textContent;
     expect(JSON.parse(corporateActionLocation.slice(corporateActionLocation.indexOf(':') + 1))).toEqual({ corporateActionStock: { stock_id: 11, symbol: 'AAA', name: 'AAA Ltd', exchange: 'NSE' } });

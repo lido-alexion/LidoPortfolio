@@ -64,6 +64,7 @@ const emptyForm = () => ({
     name: '',
     exchange: 'NSE',
     execution_exchange: 'NSE',
+    venue_warning: '',
     type: 'buy',
     quantity: '',
     price: '',
@@ -366,6 +367,8 @@ export default function TransactionsPage() {
             name: stock.name || stock.symbol,
             exchange,
             type: 'sell',
+            execution_exchange: prefill.execution_exchange || 'NSE',
+            venue_warning: prefill.venue_status === 'known' ? '' : (prefill.venue_status || 'unknown'),
             quantity: prefill.quantity,
             price: prefill.price != null && prefill.price > 0 ? String(prefill.price) : '',
             total_invested: calculatedTotal(prefill.quantity, prefill.price),
@@ -929,7 +932,8 @@ export default function TransactionsPage() {
             ...prev,
 
             exchange,
-            execution_exchange: exchange === 'BSE' ? 'BSE' : (prev.execution_exchange || 'NSE'),
+            execution_exchange: exchange === 'BSE' ? 'BSE' : 'NSE',
+            venue_warning: '',
 
         }));
 
@@ -1316,7 +1320,7 @@ export default function TransactionsPage() {
                                         <div className="mt-2">
                                             <SegmentToggle label="Execution venue" ariaLabel="Execution venue"
                                                 value={form.execution_exchange || 'NSE'}
-                                                onChange={(execution_exchange) => setForm({ ...form, execution_exchange })}
+                                                onChange={(execution_exchange) => setForm({ ...form, execution_exchange, venue_warning: '' })}
                                                 options={[{ value: 'NSE', label: 'NSE' }, { value: 'BSE', label: 'BSE' }]} />
                                         </div>
                                     )}
@@ -1343,7 +1347,7 @@ export default function TransactionsPage() {
                                                 label="Execution venue"
                                                 ariaLabel="Execution venue"
                                                 value={form.execution_exchange || 'NSE'}
-                                                onChange={(execution_exchange) => setForm({ ...form, execution_exchange })}
+                                                onChange={(execution_exchange) => setForm({ ...form, execution_exchange, venue_warning: '' })}
                                                 options={[{ value: 'NSE', label: 'NSE' }, { value: 'BSE', label: 'BSE' }]}
                                             />
                                         )}
@@ -1363,6 +1367,14 @@ export default function TransactionsPage() {
                                             ]}
                                         />
                                     </div>
+                                    {form.type === 'sell' && form.venue_warning && (
+                                        <div className="small text-warning" role="status">
+                                            <span aria-hidden="true">⚠ </span>
+                                            {form.venue_warning === 'mixed'
+                                                ? 'Shares were purchased on multiple platforms. Please select the execution venue and enter quantity manually.'
+                                                : 'The purchase venue could not be identified. Please check the execution venue; you may change it.'}
+                                        </div>
+                                    )}
 
                                     <div>
 

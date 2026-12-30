@@ -7,7 +7,6 @@ use App\Http\Controllers\Controller;
 use App\Models\Holding;
 use App\Models\Transaction;
 use App\Services\CashManagementService;
-use App\Services\HoldingsCalculationService;
 use App\Services\PortfolioSnapshotRebuildService;
 use App\Services\StockResolverService;
 use App\Services\TransactionRealizationService;
@@ -21,7 +20,6 @@ use Illuminate\Validation\ValidationException;
 class TransactionController extends Controller
 {
     public function __construct(
-        protected HoldingsCalculationService $holdings,
         protected StockResolverService $stocks,
         protected PortfolioSnapshotRebuildService $snapshotRebuild,
         protected TransactionRealizationService $realizations,
@@ -33,7 +31,7 @@ class TransactionController extends Controller
     public function index(Request $request): JsonResponse
     {
         $profile = \activePortfolio();
-        $this->holdings->recalculateForProfile($profile);
+        // Financial write paths maintain holdings; navigation must never replay writes.
 
         $scope = $request->input('scope', 'open');
         if (! in_array($scope, ['open', 'closed', 'all'], true)) {

@@ -21,8 +21,9 @@ export function buildSellPrefillFromHolding(holding) {
     }
 
     const summary = holding.stoploss_summary || holding.summary || {};
-    const latestClose = summary.latest_close != null ? Number(summary.latest_close) : null;
-    const price = latestClose != null && latestClose > 0 ? latestClose : null;
+    const rawPrice = Object.hasOwn(holding, 'sell_price') ? holding.sell_price : summary.latest_close;
+    const latestClose = rawPrice != null ? Number(rawPrice) : null;
+    const price = Number.isFinite(latestClose) && latestClose > 0 ? latestClose : null;
     const ownerKey = holding.owner_key || (holding.is_unmanaged ? 'unmanaged' : null);
 
     return {
@@ -31,8 +32,11 @@ export function buildSellPrefillFromHolding(holding) {
             symbol: stock.symbol,
             name: stock.name || stock.symbol,
             exchange: stock.exchange || 'NSE',
+            is_dual_listed: Boolean(stock.is_dual_listed),
         },
-        quantity,
+        quantity: holding.sell_venue?.status === 'mixed' ? '' : quantity,
+        execution_exchange: holding.sell_venue?.execution_exchange || 'NSE',
+        venue_status: holding.sell_venue?.status || 'unknown',
         price,
         owner_key: ownerKey,
         strategy_id: holding.strategy_id != null ? Number(holding.strategy_id) : null,
