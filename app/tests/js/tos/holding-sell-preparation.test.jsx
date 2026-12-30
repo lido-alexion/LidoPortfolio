@@ -47,10 +47,11 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
 
-it('uses normal Holdings navigation, prefills existing form, and does not write until Save', async () => {
+it.each(['NSE', 'BSE'])('prefills known %s purchase venue and does not write until Save', async (venue) => {
+    holding.sell_venue.execution_exchange = venue;
     await openSell();
     expect(screen.getByLabelText('Quantity')).toHaveValue('10');
-    expect(group('Execution venue').getByRole('button', { name: 'BSE' })).toHaveAttribute('aria-pressed', 'true');
+    expect(group('Execution venue').getByRole('button', { name: venue, exact: true })).toHaveAttribute('aria-pressed', 'true');
     expect(group('Transaction type').getByRole('button', { name: 'Sell' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.queryByText(/Cancel Sell|Finish.*Sell|Resume.*Sell|confirm.*venue/i)).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
@@ -60,14 +61,14 @@ it('uses normal Holdings navigation, prefills existing form, and does not write 
     fireEvent.click(screen.getAllByRole('button', { name: 'Sell', exact: true })[0]);
     fireEvent.click(await screen.findByRole('button', { name: 'Save Transaction' }));
     await waitFor(() => expect(api.post).toHaveBeenCalledWith('/transactions', expect.objectContaining({
-        stock_id: 3, type: 'sell', owner_key: 'unmanaged', quantity: 10, price: 230, execution_exchange: 'BSE',
+        stock_id: 3, type: 'sell', owner_key: 'unmanaged', quantity: 10, price: 230, execution_exchange: venue,
     }), expect.any(Object)));
 });
 
-it('leaves mixed quantity empty, warns, and permits manual quantity and venue before saving', async () => {
+it('hides mixed venue warning, leaves quantity empty, and permits manual quantity and venue before saving', async () => {
     holding.sell_venue = { status: 'mixed', execution_exchange: null };
     await openSell();
-    expect(screen.getByText(/purchased on multiple platforms/)).toBeVisible();
+    expect(screen.queryByText(/purchased on multiple platforms|purchase venue could not be identified/)).toBeNull();
     expect(screen.getByLabelText('Quantity')).toHaveValue('');
     expect(screen.getByRole('button', { name: 'Save Transaction' })).toBeDisabled();
     fireEvent.click(group('Execution venue').getByRole('button', { name: 'BSE' }));
@@ -76,13 +77,17 @@ it('leaves mixed quantity empty, warns, and permits manual quantity and venue be
     await waitFor(() => expect(api.post).toHaveBeenCalledWith('/transactions', expect.objectContaining({ quantity: 4, execution_exchange: 'BSE' }), expect.any(Object)));
 });
 
-it('unknown advisory alone does not block saving', async () => {
+it('hides unknown venue warning and preserves default venue, quantity, and saving', async () => {
     holding.sell_venue = { status: 'unknown', execution_exchange: null };
     await openSell();
-    expect(screen.getByText(/could not be identified/)).toBeVisible();
+    expect(screen.queryByText(/purchased on multiple platforms|purchase venue could not be identified/)).toBeNull();
+    expect(screen.getByLabelText('Quantity')).toHaveValue('10');
+    expect(group('Execution venue').getByRole('button', { name: 'NSE', exact: true })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: 'Save Transaction' })).toBeEnabled();
     fireEvent.click(screen.getByRole('button', { name: 'Save Transaction' }));
-    await waitFor(() => expect(api.post).toHaveBeenCalled());
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/transactions', expect.objectContaining({
+        quantity: 10, execution_exchange: 'NSE',
+    }), expect.any(Object)));
 });
 
 it('resets execution venue on BSE then NSE+ exchange selection', async () => {
@@ -109,7 +114,7 @@ it('never substitutes buy price when latest price is missing or invalid', () => 
     expect(buildSellPrefillFromHolding({ ...holding, owner_key: 'strategy:9' }).owner_key).toBe('strategy:9');
 });
 
-it('clears unknown advisory even when the selected venue is clicked again', async () => {
+it('keeps unknown venue warning hidden when the selected venue is clicked again', async () => {
     holding.sell_venue = { status: 'unknown' };
     await openSell();
     fireEvent.click(group('Execution venue').getByRole('button', { name: 'NSE', exact: true }));

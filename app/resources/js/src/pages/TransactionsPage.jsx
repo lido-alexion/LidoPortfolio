@@ -1367,14 +1367,6 @@ export default function TransactionsPage() {
                                             ]}
                                         />
                                     </div>
-                                    {form.type === 'sell' && form.venue_warning && (
-                                        <div className="small text-warning" role="status">
-                                            <span aria-hidden="true">⚠ </span>
-                                            {form.venue_warning === 'mixed'
-                                                ? 'Shares were purchased on multiple platforms. Please select the execution venue and enter quantity manually.'
-                                                : 'The purchase venue could not be identified. Please check the execution venue; you may change it.'}
-                                        </div>
-                                    )}
 
                                     <div>
 
