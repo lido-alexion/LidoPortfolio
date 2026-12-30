@@ -32,6 +32,17 @@ export function buildTransactionTableColumns({ onEdit, onDelete, showRealization
             header: 'Stock',
             accessorFn: (row) => row.stock?.symbol,
         },
+        {
+            accessorKey: 'execution_exchange',
+            header: 'Execution venue',
+            cell: ({ getValue }) => {
+                const value = getValue();
+                if (value == null || String(value).trim() === '') {
+                    return <span className="text-muted">Not recorded</span>;
+                }
+                return value;
+            },
+        },
         { accessorKey: 'type', header: 'Type' },
         {
             accessorKey: 'quantity',
