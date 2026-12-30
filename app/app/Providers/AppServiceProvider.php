@@ -170,11 +170,6 @@ class AppServiceProvider extends ServiceProvider
             config(['sanctum.stateful' => $hosts]);
         }
 
-        RateLimiter::for('sell-resume', function (Request $request) {
-            // Untrusted identities/selectors cannot mint fresh buckets, and this
-            // callback must not resolve a principal before revocation/CSRF.
-            return Limit::perMinute(30)->by('sell-resume:'.$request->ip());
-        });
         RateLimiter::for('stock-search', function (Request $request) {
             return Limit::perMinute(60)->by($request->user()?->id ?: $request->ip());
         });

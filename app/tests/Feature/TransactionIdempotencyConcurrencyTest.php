@@ -153,10 +153,7 @@ class TransactionIdempotencyConcurrencyTest extends TestCase
                     ];
                     throw new \RuntimeException('Both HTTP requests did not concurrently block on the locked portfolio row: '.json_encode($details));
                 }
-                // Allow the MariaDB lock-wait snapshot to refresh between reads.
-                // A 20 ms poll observed an empty snapshot despite both workers
-                // holding real lock waits; keep the two-wait gate and deadline.
-                usleep(250_000);
+                usleep(20_000);
             }
         } finally {
             if ($lockDb->transactionLevel() > 0) {

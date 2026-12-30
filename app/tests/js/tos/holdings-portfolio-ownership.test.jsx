@@ -5,7 +5,6 @@ import { MemoryRouter, useLocation } from 'react-router-dom';
 import api from '../../../resources/js/src/api';
 import AuthContext from '../../../resources/js/src/context/AuthContext';
 import { PortfolioProvider, usePortfolio } from '../../../resources/js/src/context/PortfolioContext';
-import { readLocalSellDraft, discardLocalSellDraft } from '../../../resources/js/src/utils/localSellActivity';
 import PortfolioSwitcher from '../../../resources/js/src/components/PortfolioSwitcher';
 import HoldingsPage from '../../../resources/js/src/pages/HoldingsPage';
 
@@ -187,18 +186,13 @@ it('guards synchronous storage changes, preserves same-scope navigation, and sco
     baseApi(); const view = mount(); await screen.findByText('AAA');
     fireEvent.click(screen.getByRole('button', { name: 'Sell', exact: true }));
     const sellLocation = screen.getByText(/\/transactions:/).textContent;
-    const state = JSON.parse(sellLocation.slice(sellLocation.indexOf(':') + 1));
-    expect(Object.keys(state)).toEqual(['localSellId']);
-    expect(readLocalSellDraft(state.localSellId, 7, 1)?.prefill).toMatchObject({ stock: { id: 11, symbol: 'AAA', exchange: '' }, execution_exchange: '', quantity: 4, price: 14, owner_key: 'unmanaged' });
+    expect(JSON.parse(sellLocation.slice(sellLocation.indexOf(':') + 1))).toEqual({ sellPrefill: { stock: { id: 11, symbol: 'AAA', name: 'AAA Ltd', exchange: 'NSE' }, quantity: 4, price: 14, owner_key: null, strategy_id: null } });
     fireEvent.click(screen.getByRole('button', { name: 'Split/Bonus' }));
     const corporateActionLocation = screen.getByText(/\/corporate-action:/).textContent;
     expect(JSON.parse(corporateActionLocation.slice(corporateActionLocation.indexOf(':') + 1))).toEqual({ corporateActionStock: { stock_id: 11, symbol: 'AAA', name: 'AAA Ltd', exchange: 'NSE' } });
     sessionStorage.setItem('portfolio_active_id', '2'); fireEvent.click(screen.getByRole('button', { name: 'Sell', exact: true }));
     expect(screen.getByText(/\/corporate-action:/)).toBeVisible();
     view.unmount();
-    // This harness observes navigation without mounting the transaction route,
-    // so dispose its unconsumed entry latch before testing a fresh page mount.
-    discardLocalSellDraft(state.localSellId);
     const pending = deferred(); api.get.mockImplementation((path) => path === '/portfolios' ? Promise.resolve(portfolioResponse) : path === '/holdings' ? pending.promise : Promise.resolve(modeResponse()));
     api.get.mockClear();
     mount(); await waitFor(() => expect(api.get).toHaveBeenCalledWith('/holdings'));

@@ -1,10 +1,7 @@
-import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import React, { useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 
 import api from '../api';
-import LocalSellAdmission from '../components/LocalSellAdmission';
-import { outstandingOperationWork, subscribeOperationWork, trackOperationWork } from '../utils/operationRequests';
-import { localSellPath, enterLocalSell, resolveLocalSellId, pauseForLocalSell, readLocalSellDraft } from '../utils/localSellActivity';
 
 import { DataTableCard } from '../components/DataTable';
 
@@ -160,50 +157,15 @@ function calculatedTotal(quantity, price) {
 
 export default function TransactionsPage() {
     const location = useLocation();
-    const id = resolveLocalSellId(location);
-    return <LocalSellAdmission key={id || 'normal'} id={id}><TransactionFormPage /></LocalSellAdmission>;
-}
-
-function TransactionFormPage() {
-    const location = useLocation();
     const navigate = useNavigate();
-    const navigateRef = useRef(navigate);
-    navigateRef.current = navigate;
     const portfolioContext = useContext(PortfolioContext);
     const authContext = useContext(AuthContext);
     const userId = authContext?.user?.id == null ? null : String(authContext.user.id);
     const portfolioId = portfolioContext?.activePortfolio?.id == null
         ? null : String(portfolioContext.activePortfolio.id);
     const scope = userId && portfolioId ? `${userId}:${portfolioId}` : null;
-    const waitingForRequests = useSyncExternalStore(subscribeOperationWork, outstandingOperationWork) > 0;
     const [portfolioEventRevision, setPortfolioEventRevision] = useState(0);
-    // Keep the financial workflow attached to this mounted page, even if a
-    // sidebar link removes history state or selects the same route again.
-    const sellHandle = useRef(resolveLocalSellId(location));
-    if (location.state?.localSellExit) sellHandle.current = null;
-    if (location.state?.localSellId) sellHandle.current = location.state.localSellId;
-    const localSellId = sellHandle.current;
-    const localSellRoute = Boolean(localSellId);
-    useLayoutEffect(() => {
-        if (location.state?.localSellExit) setPortfolioEventRevision(0);
-    }, [location.state?.localSellExit]);
-    useLayoutEffect(() => {
-        if (localSellId && (location.pathname !== '/transactions' || location.state?.localSellId !== localSellId || location.search !== `?sell=${encodeURIComponent(localSellId)}`)) {
-            navigate(localSellPath('/transactions', localSellId), { replace: true, state: { localSellId } });
-        }
-    }, [localSellId, location.pathname, location.search, location.state?.localSellId, navigate]);
-    const localSellDraft = portfolioEventRevision === 0
-        ? readLocalSellDraft(localSellId, userId, portfolioId) : null;
-    const prefillState = localSellRoute ? localSellDraft?.prefill : location.state?.sellPrefill;
-    const [localSaved, setLocalSaved] = useState(() => localSellDraft?.saved || null);
-    const submissionInFlight = useRef(false);
-    const scopedPendingRequest = getPendingTransactionRequest(userId, portfolioId);
-    const pendingRequest = localSellRoute ? scopedPendingRequest : null;
-    const matchingPendingSell = pendingRequest?.payload?.type === 'sell'
-        && Number(pendingRequest.payload.stock_id) === Number(localSellDraft?.prefill.stock.id)
-        && pendingRequest.payload.owner_key === localSellDraft?.prefill.owner_key;
-    useLayoutEffect(() => localSellRoute ? pauseForLocalSell(localSellId) : undefined, [localSellRoute, localSellId]);
-    const renderedOwnershipKey = scope ? `${scope}:${portfolioEventRevision}:${localSellId || 'normal'}` : null;
+    const renderedOwnershipKey = scope ? `${scope}:${portfolioEventRevision}` : null;
     const ownershipRef = useRef({ key: null, mounted: false });
     const operationRef = useRef(0);
     const transactionReadRef = useRef(0);
@@ -324,7 +286,7 @@ function TransactionFormPage() {
 
     const [entryMode, setEntryModeRaw] = useState('single');
     const setEntryMode = useCallback((value) => { if (ownershipIsCurrent()) setEntryModeRaw(value); }, [ownershipIsCurrent]);
-    const pageTab = !localSellRoute && location.pathname.startsWith('/transactions/pending') ? 'pending' : 'history';
+    const pageTab = location.pathname.startsWith('/transactions/pending') ? 'pending' : 'history';
 
     const setPageTab = useCallback((tab) => {
         navigate(tab === 'pending' ? '/transactions/pending' : '/transactions');
@@ -333,7 +295,7 @@ function TransactionFormPage() {
 
 
     const load = useCallback(async () => {
-        if (localSellRoute || !scope || !ownershipIsCurrent()) return;
+        if (!scope || !ownershipIsCurrent()) return;
         const owns = ownershipIsCurrent;
         const request = ++transactionReadRef.current;
         setLoading(true);
@@ -345,10 +307,10 @@ function TransactionFormPage() {
         } finally {
             if (request === transactionReadRef.current && owns()) setLoading(false);
         }
-    }, [ownershipIsCurrent, scope, localSellRoute]);
+    }, [ownershipIsCurrent, scope]);
 
     const loadFeeSettings = useCallback(async () => {
-        if (localSellRoute || !scope) return;
+        if (!scope) return;
         const owns = ownershipIsCurrent;
         const request = ++settingsReadRef.current;
         try {
@@ -357,7 +319,7 @@ function TransactionFormPage() {
         } catch {
             // Keep the last confirmed fee settings when this read fails.
         }
-    }, [ownershipIsCurrent, scope, localSellRoute]);
+    }, [ownershipIsCurrent, scope]);
 
 
 
@@ -369,20 +331,20 @@ function TransactionFormPage() {
 
     useEffect(() => {
         if (!scope || !ownershipIsCurrent()) return;
-        const prefill = prefillState;
+        const prefill = location.state?.sellPrefill;
         if (!prefill?.stock) {
             return;
         }
 
         const stock = prefill.stock;
-        const exchange = stock.exchange || (localSellRoute ? '' : 'NSE');
+        const exchange = stock.exchange || 'NSE';
 
         operationRef.current += 1;
         validationTokenRef.current += 1;
         setSubmitting(false);
         setValidatingSymbol(false);
         setEntryMode('single');
-        if (!localSellRoute) setCachedStockValidation(exchange, stock.symbol, {
+        setCachedStockValidation(exchange, stock.symbol, {
             valid: true,
             stock,
             source: 'local',
@@ -403,31 +365,15 @@ function TransactionFormPage() {
             symbol: stock.symbol,
             name: stock.name || stock.symbol,
             exchange,
-            ...(localSellRoute ? { execution_exchange: prefill.execution_exchange || '', execution_venue_confirmed: false } : {}),
             type: 'sell',
             quantity: prefill.quantity,
             price: prefill.price != null && prefill.price > 0 ? String(prefill.price) : '',
             total_invested: calculatedTotal(prefill.quantity, prefill.price),
             transaction_date: getLocalTodayDateString(),
             owner_key: prefill.owner_key || '',
-            ...(localSellDraft?.saved && localSellDraft.submittedPayload ? {
-                ...localSellDraft.submittedPayload,
-                execution_venue_confirmed: true,
-                total_invested: calculatedTotal(localSellDraft.submittedPayload.quantity, localSellDraft.submittedPayload.price),
-            } : {}),
-            ...(localSellRoute && matchingPendingSell ? {
-                ...pendingRequest.payload,
-                execution_venue_confirmed: true,
-                total_invested: calculatedTotal(pendingRequest.payload.quantity, pendingRequest.payload.price),
-            } : {}),
         });
-        if (localSellRoute) {
-            setLocalSaved(localSellDraft?.saved || null);
-            setSellLots([{ stock_id: stock.id, quantity: prefill.quantity, owner_key: prefill.owner_key }]);
-            setLoading(false);
-        }
 
-        if (!localSellRoute) navigateRef.current('/transactions', { replace: true, state: {} });
+        navigate('/transactions', { replace: true, state: {} });
 
         const owns = ownershipIsCurrent;
         requestAnimationFrame(() => {
@@ -437,12 +383,12 @@ function TransactionFormPage() {
                 block: 'start',
             });
         });
-    }, [prefillState, scope, ownershipIsCurrent, localSellRoute, localSellDraft]);
+    }, [location.state, navigate, scope, ownershipIsCurrent]);
 
     const sellStockId = Number(form.stock_id || selectedStock?.id || 0);
 
     useEffect(() => {
-        if (localSellRoute || !ownershipIsCurrent()) return undefined;
+        if (!ownershipIsCurrent()) return undefined;
         if (form.type !== 'sell' || !sellStockId) {
             setSellLots([]);
             return undefined;
@@ -468,7 +414,7 @@ function TransactionFormPage() {
         return () => {
             cancelled = true;
         };
-    }, [form.type, sellStockId, ownershipIsCurrent, localSellRoute]);
+    }, [form.type, sellStockId, ownershipIsCurrent]);
 
     const ownerOptions = useMemo(() => {
         const map = new Map();
@@ -619,7 +565,7 @@ function TransactionFormPage() {
 
         e.preventDefault();
         const owns = ownershipIsCurrent;
-        if (!owns() || (localSellRoute && submissionInFlight.current) || (localSellRoute && (localSaved || !localSellDraft))) return;
+        if (!owns()) return;
         const operation = ++operationRef.current;
         const current = () => operationRef.current === operation && owns();
 
@@ -630,20 +576,7 @@ function TransactionFormPage() {
             return;
         }
 
-        if (localSellRoute && pendingRequest && !matchingPendingSell) {
-            setTransactionSaveError('Resolve the previous unconfirmed request in Transactions before recording this sale.');
-            return;
-        }
-        const payload = localSellRoute && matchingPendingSell ? pendingRequest.payload
-            : { ...buildPayload(), transaction_date: txDate };
-        if (localSellRoute && (!['NSE', 'BSE'].includes(payload.execution_exchange) || (!matchingPendingSell && !form.execution_venue_confirmed))) {
-            setTransactionSaveError('Choose the execution venue from your contract note.');
-            return;
-        }
-        if (localSellRoute && !matchingPendingSell && Number(form.quantity) > localSellDraft.prefill.quantity) {
-            setTransactionSaveError('Quantity exceeds the selected holding.');
-            return;
-        }
+        const payload = { ...buildPayload(), transaction_date: txDate };
 
         if (!form.id && form.type === 'sell' && !form.recommendation_id && ownerOptions.length > 1 && !form.owner_key) {
             showToast('This sell could affect more than one owner. Choose the Strategy or unmanaged lot.', 'danger');
@@ -661,9 +594,7 @@ function TransactionFormPage() {
         }
 
         setTransactionSaveError('');
-        submissionInFlight.current = true;
         setSubmitting(true);
-        const finishSubmission = localSellRoute ? trackOperationWork() : () => {};
         let requestWasPersisted = false;
         let createWasConfirmed = false;
 
@@ -686,8 +617,7 @@ function TransactionFormPage() {
                 setSymbolValidation(null);
 
             } else {
-                const requestIdentity = getOrCreateTransactionRequest(userId, portfolioId, payload, localSellRoute
-                    ? { localSellId, sellPrefill: localSellDraft.prefill } : null);
+                const requestIdentity = getOrCreateTransactionRequest(userId, portfolioId, payload);
                 if (requestIdentity.blocked) {
                     setTransactionSaveError('A previous create request in this Portfolio is still unconfirmed. Restore its exact details and retry, or review Transactions before starting another request.');
                     return;
@@ -699,25 +629,11 @@ function TransactionFormPage() {
                 requestWasPersisted = requestIdentity.persisted === true;
                 const { data } = await api.post('/transactions', payload, {
                     headers: requestIdentity.key ? { 'Idempotency-Key': requestIdentity.key } : {},
-                    ...(localSellRoute ? { sellOperation: true, expectedScope: { userId, portfolioId } } : {}),
                 });
-                // A route can unmount while the authorized write is in flight.
-                // Settle its scoped receipt/draft before touching mounted UI, so
-                // history re-entry cannot present the confirmed sale as unsaved.
-                if (localSellRoute) {
-                    localSellDraft.submittedPayload = { ...payload };
-                    localSellDraft.saved = data?.data || {};
-                }
-                if (getPendingTransactionRequest(userId, portfolioId)?.key === requestIdentity.key) {
-                    clearPendingTransactionRequest(userId, portfolioId);
-                }
-                createWasConfirmed = true;
                 if (!current()) return;
+                clearPendingTransactionRequest(userId, portfolioId);
+                createWasConfirmed = true;
                 showToast(data?.message || 'Transaction saved', 'success');
-                if (localSellRoute) {
-                    setLocalSaved(localSellDraft.saved);
-                    return;
-                }
                 setForm(emptyForm());
                 setSelectedStock(null);
                 setSymbolValidation(null);
@@ -729,12 +645,7 @@ function TransactionFormPage() {
 
             if (current()) notifyPortfolioDashboardRefresh();
 
-        } catch (failure) {
-            if (localSellRoute && current() && failure?.response?.status === 422) {
-                clearPendingTransactionRequest(userId, portfolioId);
-                setTransactionSaveError(failure.response.data?.message || 'Review the transaction details and submit again.');
-                return;
-            }
+        } catch {
             if (current()) setTransactionSaveError(createWasConfirmed
                 ? 'The transaction was saved, but the Transactions list could not be refreshed. Reload the list to confirm it.'
                 : form.id
@@ -743,8 +654,7 @@ function TransactionFormPage() {
                     ? 'The transaction create could not be confirmed. Retry the exact same details in this Portfolio; the saved request key makes that retry idempotent.'
                     : 'The transaction create could not be confirmed. Retry the exact same details only while this page remains open; a reload may lose its key. Review Transactions before retrying after a reload.');
         } finally {
-            finishSubmission();
-            submissionInFlight.current = false;
+
             if (current()) setSubmitting(false);
 
         }
@@ -753,7 +663,7 @@ function TransactionFormPage() {
 
 
 
-    const executionVenue = localSellRoute ? form.execution_exchange : ((selectedStock?.exchange || form.exchange) === 'BSE' && !selectedStock?.is_dual_listed)
+    const executionVenue = ((selectedStock?.exchange || form.exchange) === 'BSE' && !selectedStock?.is_dual_listed)
         ? 'BSE' : (form.execution_exchange || 'NSE');
 
     const feeCalculation = useMemo(() => calculateTransactionFees({
@@ -771,7 +681,7 @@ function TransactionFormPage() {
             type: form.type,
             quantity: Number(form.quantity),
             price: Number(form.price),
-            ...(localSellRoute ? {} : { fees: feeCalculation.total }),
+            fees: feeCalculation.total,
             execution_exchange: executionVenue,
             transaction_date: form.transaction_date,
             notes: form.notes,
@@ -1268,7 +1178,6 @@ function TransactionFormPage() {
     const transactionDateIsFuture = isTransactionDateInFuture(resolvedTransactionDate);
 
     const canSubmit = useMemo(() => {
-        if (localSellRoute && (!['NSE', 'BSE'].includes(form.execution_exchange) || !form.execution_venue_confirmed)) return false;
 
         if (!isValidTransactionDate(resolvedTransactionDate)) {
 
@@ -1296,7 +1205,7 @@ function TransactionFormPage() {
 
         return true;
 
-    }, [form, isSymbolValidated, resolvedTransactionDate, localSellRoute]);
+    }, [form, isSymbolValidated, resolvedTransactionDate]);
 
     const filteredTransactions = useMemo(() => {
         const query = stockSearch.trim().toLowerCase();
@@ -1326,35 +1235,14 @@ function TransactionFormPage() {
 
 
 
-    if (localSellRoute && !localSellDraft) return <div className="alert alert-warning">
-        This sale draft expired or belongs to another account or Portfolio. <Link to={localSellPath('/holdings', localSellId)} state={{ localSellReturnId: localSellId }}>Return to Holdings snapshot</Link>. <Link to="/transactions" replace state={{ localSellExit: true }}>Finish sale workflow</Link>.
-    </div>;
-
     return (
 
         <div className="row g-3">
-            {!localSellRoute && scopedPendingRequest?.context?.localSellId && <div className="col-12" role="status">
-                An earlier sale is unconfirmed. <button type="button" className="btn btn-link p-0" disabled={waitingForRequests} onClick={() => {
-                    if (outstandingOperationWork() > 0 || !ownershipIsCurrent()) return;
-                    const pending = getPendingTransactionRequest(userId, portfolioId);
-                    if (pending?.key !== scopedPendingRequest.key || !enterLocalSell(pending.context.localSellId)) return;
-                    navigate(localSellPath('/transactions', pending.context.localSellId), { state: { localSellId: pending.context.localSellId } });
-                }}>Resume exact sale retry</button>. Its saved details and request key are retained.
-            </div>}
-            {localSellRoute && <div className="col-12">
-                <p>Background account reads and unsent browser diagnostic reports are paused until you finish. Earlier server diagnostic work may still complete. Errors from an explicit submission are still reported. Previously queued technical traces may still be exported.</p>
-                <p>Record a sale that already happened. Review the quantity and latest-close price against your execution. Saving records a transaction; it does not place a broker order.</p>
-                {localSaved && <p role="status">Transaction recorded. Fees: {localSaved.fees ?? 'calculated by server'}. The holdings snapshot has not been refreshed.</p>}
-                <button type="button" className="btn btn-outline-secondary" disabled={submitting} onClick={() => {
-                    navigate(localSellPath('/holdings', localSellId), { state: { localSellReturnId: localSellId } });
-                }}>{localSaved ? 'Return to Holdings' : 'Cancel sell'}</button>
-            </div>}
 
             <div className="col-12">
                 <div className="d-flex flex-wrap align-items-center justify-content-between gap-2">
                     <h1 className="h3 mb-0">Transactions</h1>
                     <SegmentToggle
-                        disabled={localSellRoute}
                         ariaLabel="Transactions page tabs"
                         className="lido-segment-toggle--page-tabs"
                         value={pageTab}
@@ -1377,7 +1265,6 @@ function TransactionFormPage() {
             <div className="col-12">
                 <SegmentToggle
                     label="Add transactions"
-                    disabled={localSellRoute}
                     ariaLabel="Transaction entry mode"
                     value={entryMode}
                     onChange={setEntryMode}
@@ -1401,14 +1288,13 @@ function TransactionFormPage() {
                 ) : (
                 <div className="card lido-transaction-form-card" id="transaction-form-card">
 
-                    <h2 className="card-header h5 mb-0">{form.id ? 'Edit Transaction' : 'Add Transaction'}</h2>
+                    <div className="card-header">{form.id ? 'Edit Transaction' : 'Add Transaction'}</div>
 
                     <div className="card-body">
 
                         <form onSubmit={createTx} className="d-grid gap-3">
-                            <fieldset className="d-grid gap-3" disabled={localSellRoute && (submitting || Boolean(pendingRequest) || Boolean(localSaved))}>
 
-                            {form.id || localSellRoute ? (
+                            {form.id ? (
 
                                 <div>
 
@@ -1426,21 +1312,11 @@ function TransactionFormPage() {
 
                                     />
 
-                                    {localSellRoute && <div className="mt-2">
-                                        <p>The prefilled exchange is the stock listing, not evidence of where this sale executed. Check your contract note and change it if needed.</p>
-                                        <label>
-                                            <input type="checkbox" checked={Boolean(form.execution_venue_confirmed)}
-                                                disabled={!['NSE', 'BSE'].includes(form.execution_exchange)}
-                                                onChange={(event) => setForm({ ...form, execution_venue_confirmed: event.target.checked })} />
-                                            {' '}I confirm the execution venue from my contract note
-                                        </label>
-                                    </div>}
-                                    {localSellRoute && !form.execution_exchange && <p role="status">The holding does not identify a single execution venue. Choose NSE or BSE from your contract note before submitting.</p>}
-                                    {(localSellRoute || (selectedStock?.exchange || form.exchange || 'NSE') === 'NSE' || Boolean(selectedStock?.is_dual_listed)) && (
+                                    {((selectedStock?.exchange || form.exchange || 'NSE') === 'NSE' || Boolean(selectedStock?.is_dual_listed)) && (
                                         <div className="mt-2">
                                             <SegmentToggle label="Execution venue" ariaLabel="Execution venue"
-                                                value={localSellRoute ? form.execution_exchange : (form.execution_exchange || 'NSE')}
-                                                onChange={(execution_exchange) => setForm({ ...form, execution_exchange, ...(localSellRoute ? { execution_venue_confirmed: false } : {}) })}
+                                                value={form.execution_exchange || 'NSE'}
+                                                onChange={(execution_exchange) => setForm({ ...form, execution_exchange })}
                                                 options={[{ value: 'NSE', label: 'NSE' }, { value: 'BSE', label: 'BSE' }]} />
                                         </div>
                                     )}
@@ -1603,7 +1479,6 @@ function TransactionFormPage() {
                                 </div>
                             )}
 
-                            {localSellRoute && <p>Type: Sell · Owner: {ownerLabelFromKey(form.owner_key)}</p>}
                             {form.type === 'sell' && !form.recommendation_id && ownerOptions.length > 1 ? (
                                 <div>
                                     <label className="form-label" htmlFor="tx-owner-key">Owner</label>
@@ -1709,16 +1584,16 @@ function TransactionFormPage() {
                                         aria-labelledby="tx-fees-label"
                                         aria-describedby="tx-fees-help"
                                     >
-                                        {localSellRoute ? 'Calculated on submit' : roundToTwoDecimals(feeCalculation.total)}
+                                        {roundToTwoDecimals(feeCalculation.total)}
                                     </div>
-                                    {!localSellRoute && <FeeBreakdownHint
+                                    <FeeBreakdownHint
                                         id="tx-fees-hint"
                                         breakdown={feeCalculation.breakdown}
                                         total={feeCalculation.total}
-                                    />}
+                                    />
                                 </div>
                                 <div id="tx-fees-help" className="form-text">
-                                    {localSellRoute ? 'Calculated by the server using current Settings and the execution venue.' : 'Estimated from Settings and the execution platform.'} The server applies grouped DP charges once per stock/day; legacy fees remain unchanged until historical recalculation.
+                                    Estimated from Settings and the execution platform. The server applies grouped DP charges once per stock/day; legacy fees remain unchanged until historical recalculation.
                                 </div>
 
                             </div>
@@ -1768,7 +1643,6 @@ function TransactionFormPage() {
                                     className="form-control"
 
                                     rows={2}
-                                    maxLength={1000}
 
                                     value={form.notes}
 
@@ -1780,23 +1654,21 @@ function TransactionFormPage() {
 
 
 
-                            </fieldset>
-                            {localSellRoute && pendingRequest && <p role="status">An earlier submission is unconfirmed. Retry uses its original details unchanged.</p>}
                             {transactionSaveError && <div className="alert alert-danger py-2" role="alert">{transactionSaveError}</div>}
-                            {!localSellRoute && !form.id && transactionSaveError && getPendingTransactionRequest(userId, portfolioId)
+                            {!form.id && transactionSaveError && getPendingTransactionRequest(userId, portfolioId)
                                 && getPendingTransactionRequest(userId, portfolioId).fingerprint !== transactionRequestFingerprint({ ...buildPayload(), transaction_date: parseTransactionDateDisplay(transactionDateInput) }) && (
                                 <button className="btn btn-sm btn-outline-danger" type="button" onClick={() => {
                                     clearPendingTransactionRequest(userId, portfolioId);
                                     setTransactionSaveError('The prior request key was cleared after you confirmed the transaction did not save.');
                                 }}>I reviewed Transactions; start a new request</button>
                             )}
-                            <button className="btn btn-primary" type="submit" disabled={!canSubmit || submitting || (localSellRoute && Boolean(localSaved)) || (localSellRoute && Boolean(pendingRequest) && !matchingPendingSell)}>
+                            <button className="btn btn-primary" type="submit" disabled={!canSubmit || submitting}>
 
                                 {submitting
                                     ? (form.id ? 'Updating...' : 'Adding...')
                                     : (form.id
                                         ? (transactionSaveError ? 'Retry Update' : 'Update Transaction')
-                                        : (localSellRoute && matchingPendingSell ? 'Retry same transaction' : 'Save Transaction'))}
+                                        : 'Save Transaction')}
 
                             </button>
 
@@ -1839,7 +1711,7 @@ function TransactionFormPage() {
                 )}
             </div>
 
-            {!localSellRoute && <div className="col-12" id="active-transactions-table">
+            <div className="col-12" id="active-transactions-table">
 
                 <DataTableCard
 
@@ -1890,7 +1762,7 @@ function TransactionFormPage() {
 
                 />
 
-            </div>}
+            </div>
 
             </>
             )}

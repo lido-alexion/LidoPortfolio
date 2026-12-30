@@ -1,6 +1,5 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
 import api from '../api';
-import { isLocalSellOpen } from '../utils/localSellActivity';
 
 const NotificationContext = createContext(null);
 
@@ -11,7 +10,6 @@ export function NotificationProvider({ children }) {
     const [error, setError] = useState(null);
 
     const refresh = useCallback(async () => {
-        if (isLocalSellOpen()) return null;
         setLoading(true);
         setError(null);
         try {

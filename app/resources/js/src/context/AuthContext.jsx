@@ -8,7 +8,6 @@ import React, {
     useState,
 } from 'react';
 import api from '../api';
-import { isLocalSellOpen, requireLocalSellRecovery } from '../utils/localSellActivity';
 import { ensureCsrfCookie, resetCsrfCookie } from '../auth/csrf';
 import { consumeRedirectPath, saveRedirectPath } from '../auth/redirect';
 import { clearDashboardCachesForUser } from '../utils/dashboardCache';
@@ -17,9 +16,9 @@ import { beginAuthTransition, isAuthTransitionLeaseExpired, isCurrentAuthTransit
 
 const AuthContext = createContext(null);
 
-export function AuthProvider({ children, initialBootstrap = null }) {
-    const [user, setUser] = useState(initialBootstrap?.user || null);
-    const [loading, setLoading] = useState(!initialBootstrap);
+export function AuthProvider({ children }) {
+    const [user, setUser] = useState(null);
+    const [loading, setLoading] = useState(true);
     const [sessionExpired, setSessionExpired] = useState(false);
     const userRef = useRef(null);
     const identityGeneration = useRef(0);
@@ -61,10 +60,6 @@ export function AuthProvider({ children, initialBootstrap = null }) {
         let cancelled = false;
 
         (async () => {
-            if (initialBootstrap) {
-                setAuthSessionUserId(initialBootstrap.user.id);
-                return;
-            }
             try {
                 await ensureCsrfCookie();
             } catch {
@@ -77,7 +72,6 @@ export function AuthProvider({ children, initialBootstrap = null }) {
         })();
 
         const onUnauthorized = () => {
-            if (isLocalSellOpen()) requireLocalSellRecovery('authentication');
             identityGeneration.current += 1;
             setAuthSessionUserId(null);
             const wasLoggedIn = Boolean(userRef.current);
@@ -97,12 +91,6 @@ export function AuthProvider({ children, initialBootstrap = null }) {
             if (userRef.current) {
                 setSessionExpired(true);
                 saveRedirectPath(window.location.pathname);
-            }
-            if (isLocalSellOpen()) {
-                requireLocalSellRecovery('authentication');
-                setUser(null);
-                setAuthSessionUserId(null);
-                return;
             }
             void refreshUser();
         };

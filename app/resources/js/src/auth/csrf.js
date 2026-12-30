@@ -1,6 +1,4 @@
 import axios from 'axios';
-import { isLocalSellOpen } from '../utils/localSellActivity';
-import { trackOperationWork } from '../utils/operationRequests';
 import { appUrl } from '../appBase';
 import { getAuthSessionContext } from './sessionContext';
 import { getAuthSessionSelector } from './transition';
@@ -100,43 +98,39 @@ export async function ensureCsrfCookie({ force = false, transition = false } = {
         return;
     }
 
-    if (isLocalSellOpen()) throw new Error('Finish the sale workflow before renewing CSRF state.');
-    const done = trackOperationWork();
+    csrfReady = false;
+    csrfTokenMemory = null;
+    csrfTokenSource = null;
+
+    if (force) {
+        clearLegacyCsrfCookies();
+    }
+
+    const sanctumUrl = appUrl('/sanctum/csrf-cookie');
+    const csrfHeaders = { Accept: 'application/json', 'X-Stox-Auth-Context': getAuthSessionContext() };
+    const selector = isStoredLeaseExpired() ? null : getAuthSessionSelector();
+    if (selector) csrfHeaders['X-Stox-Session-Selector'] = selector;
+    if (transition) csrfHeaders['X-Stox-Session-Mode'] = 'transition';
+
+    await axios.get(sanctumUrl, {
+        withCredentials: true,
+        headers: csrfHeaders,
+    });
+
+    // Always read the session token from the API after sanctum. Mobile browsers can
+    // still expose a stale XSRF-TOKEN at path / alongside the fresh /portfolio cookie.
     try {
-        csrfReady = false;
-        csrfTokenMemory = null;
-        csrfTokenSource = null;
-
-        if (force) {
-            clearLegacyCsrfCookies();
+        await fetchPlainCsrfToken({ transition });
+    } catch (error) {
+        const token = await waitForCsrfToken();
+        if (!token) {
+            const hint = `Use ${window.location.origin}${appUrl('/')} consistently (www or non-www), `
+                + 'clear site cookies for lidoalexion.com, then retry.';
+            throw new Error(`Could not read CSRF token after ${sanctumUrl}. ${hint}`);
         }
+    }
 
-        const sanctumUrl = appUrl('/sanctum/csrf-cookie');
-        const csrfHeaders = { Accept: 'application/json', 'X-Stox-Auth-Context': getAuthSessionContext() };
-        const selector = isStoredLeaseExpired() ? null : getAuthSessionSelector();
-        if (selector) csrfHeaders['X-Stox-Session-Selector'] = selector;
-        if (transition) csrfHeaders['X-Stox-Session-Mode'] = 'transition';
-
-        await axios.get(sanctumUrl, {
-            withCredentials: true,
-            headers: csrfHeaders,
-        });
-
-        // Always read the session token from the API after sanctum. Mobile browsers can
-        // still expose a stale XSRF-TOKEN at path / alongside the fresh /portfolio cookie.
-        try {
-            await fetchPlainCsrfToken({ transition });
-        } catch (error) {
-            const token = await waitForCsrfToken();
-            if (!token) {
-                const hint = `Use ${window.location.origin}${appUrl('/')} consistently (www or non-www), `
-                    + 'clear site cookies for lidoalexion.com, then retry.';
-                throw new Error(`Could not read CSRF token after ${sanctumUrl}. ${hint}`);
-            }
-        }
-
-        csrfReady = true;
-    } finally { done(); }
+    csrfReady = true;
 }
 
 export function resetCsrfCookie() {
@@ -153,12 +147,4 @@ function isStoredLeaseExpired() {
     } catch {
         return true;
     }
-}
-
-// The explicit resume POST returns the token for the same validated session.
-export function acceptResumedCsrfToken(token) {
-    if (typeof token !== 'string' || !token) throw new Error('Session token missing.');
-    csrfTokenMemory = token;
-    csrfTokenSource = 'plain';
-    csrfReady = true;
 }
