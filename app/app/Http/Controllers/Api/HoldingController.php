@@ -31,9 +31,10 @@ class HoldingController extends Controller
             ->where('quantity', '>', 0)
             ->get();
 
+        $sellVenues = $this->sellVenue->forHoldings($holdings);
         $data = $holdings->map(
-            fn ($holding) => [...$this->presentation->enrichHolding($profile, $holding),
-                'sell_venue' => $this->sellVenue->forHolding($holding),
+            fn ($holding, $key) => [...$this->presentation->enrichHolding($profile, $holding),
+                'sell_venue' => $sellVenues->get($key),
                 'sell_price' => $this->quotes->latestCloseOrNull((int) $holding->stock_id)
                     ?? $holding->stock?->metrics?->latest_close],
         )->values();

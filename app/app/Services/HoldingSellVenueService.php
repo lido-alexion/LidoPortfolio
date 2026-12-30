@@ -4,6 +4,7 @@ namespace App\Services;
 
 use App\Models\Holding;
 use App\Models\Transaction;
+use Illuminate\Support\Collection;
 
 /** Read-only purchase evidence; never a claim about the eventual sale venue. */
 class HoldingSellVenueService
@@ -12,12 +13,31 @@ class HoldingSellVenueService
 
     public function forHolding(Holding $holding): array
     {
-        $unknown = ['status' => 'unknown', 'execution_exchange' => null];
-        $transactions = Transaction::query()
-            ->with('recommendation.strategyVersion')
-            ->where('profile_id', $holding->profile_id)
-            ->where('stock_id', $holding->stock_id)
-            ->orderBy('transaction_date')->orderBy('id')->get();
+        return $this->forHoldings(collect([$holding]))->first();
+    }
+
+    /** Read and replay each stock/profile ledger once, with no cross-request cache. */
+    public function forHoldings(Collection $holdings): Collection
+    {
+        $results = collect();
+        foreach ($holdings->groupBy(fn (Holding $holding) => $holding->profile_id.':'.$holding->stock_id, preserveKeys: true) as $siblings) {
+            $holding = $siblings->first();
+            $transactions = Transaction::query()
+                ->with('recommendation.strategyVersion')
+                ->where('profile_id', $holding->profile_id)
+                ->where('stock_id', $holding->stock_id)
+                ->orderBy('transaction_date')->orderBy('id')->get();
+            $lots = $this->remainingLots($transactions);
+            foreach ($siblings as $key => $sibling) {
+                $results->put($key, $this->venueForHolding($sibling, $lots));
+            }
+        }
+
+        return $results;
+    }
+
+    private function remainingLots(Collection $transactions): ?array
+    {
         // A fully closed stock episode has no remaining purchases. Historical
         // attribution gaps in that episode must not taint a subsequent entry.
         $balance = 0.0;
@@ -25,7 +45,7 @@ class HoldingSellVenueService
         foreach ($transactions as $index => $transaction) {
             $balance += ($transaction->type === 'buy' ? 1 : -1) * (float) $transaction->quantity;
             if ($balance < -0.00001) {
-                return $unknown;
+                return null;
             }
             if (abs($balance) <= 0.00001) {
                 $start = $index + 1;
@@ -34,9 +54,8 @@ class HoldingSellVenueService
         $transactions = $transactions->slice($start)->values();
         $partition = $this->holdings->partitionTransactionsByOwner($transactions);
         if (! $partition['attributable']) {
-            return $unknown;
+            return null;
         }
-        $owner = $holding->owner_key ?: Holding::OWNER_UNMANAGED;
         $owners = [];
         foreach ($partition['lots'] as $key => $rows) {
             foreach ($rows as $row) {
@@ -47,15 +66,13 @@ class HoldingSellVenueService
         foreach ($transactions as $transaction) {
             $quantity = (float) $transaction->quantity;
             if ($quantity <= 0) {
-                return $unknown;
+                return null;
             }
             if ($transaction->type === 'buy') {
                 $venue = $transaction->execution_exchange;
-                // Legacy rows were defaulted to NSE by migration, not evidenced
-                // purchases. Enrollment proves the newer cash-backed write path;
-                // BSE was never a migration default. Synthetic shares are not fills.
-                if (($venue === 'NSE' && ! $transaction->dp_policy_enrolled)
-                    || $transaction->corporate_action_id !== null
+                // Use recorded purchase venues regardless of fee policy or date.
+                // Synthetic shares are not purchase fills.
+                if ($transaction->corporate_action_id !== null
                     || in_array($transaction->source, [Transaction::SOURCE_SPLIT, Transaction::SOURCE_BONUS], true)) {
                     $venue = null;
                 }
@@ -71,7 +88,7 @@ class HoldingSellVenueService
                 // Existing realization is stock-wide FIFO. If that allocation crosses
                 // an explicit owner boundary, it cannot prove this owner's venue.
                 if ($lot['owner'] !== $owners[$transaction->id]) {
-                    return $unknown;
+                    return null;
                 }
                 $used = min($quantity, $lot['quantity']);
                 $lot['quantity'] -= $used;
@@ -82,9 +99,20 @@ class HoldingSellVenueService
             }
             unset($lot);
             if ($quantity > 0.00001) {
-                return $unknown;
+                return null;
             }
         }
+
+        return $lots;
+    }
+
+    private function venueForHolding(Holding $holding, ?array $lots): array
+    {
+        $unknown = ['status' => 'unknown', 'execution_exchange' => null];
+        if ($lots === null) {
+            return $unknown;
+        }
+        $owner = $holding->owner_key ?: Holding::OWNER_UNMANAGED;
         $open = array_filter($lots, fn ($lot) => $lot['quantity'] > 0.00001 && $lot['owner'] === $owner);
         if ($open === [] || abs(array_sum(array_column($open, 'quantity')) - (float) $holding->quantity) > 0.00001) {
             return $unknown;

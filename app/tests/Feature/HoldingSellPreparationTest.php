@@ -34,7 +34,7 @@ class HoldingSellPreparationTest extends TestCase
     {
         return Transaction::query()->create([
             'profile_id' => $holding->profile_id, 'stock_id' => $holding->stock_id,
-            'type' => $type, 'quantity' => $quantity, 'price' => 100, 'fees' => 0, 'dp_policy_enrolled' => true,
+            'type' => $type, 'quantity' => $quantity, 'price' => 100, 'fees' => 0,
             'transaction_date' => '2026-01-01', 'execution_exchange' => $venue, 'owner_key' => $owner,
         ]);
     }
@@ -104,17 +104,64 @@ class HoldingSellPreparationTest extends TestCase
         $this->assertSame('BSE', app(HoldingSellVenueService::class)->forHolding($holding)['execution_exchange']);
     }
 
-    public function test_legacy_nse_default_and_synthetic_shares_are_not_venue_evidence(): void
+    public function test_recorded_venues_are_used_regardless_of_fee_enrollment_or_date(): void
     {
         [, , , $holding] = $this->fixture();
         $purchase = $this->trade($holding, 'buy', 10, 'NSE');
-        $purchase->update(['dp_policy_enrolled' => false]);
         $service = app(HoldingSellVenueService::class);
-        $this->assertSame('unknown', $service->forHolding($holding)['status']);
-        $purchase->update(['execution_exchange' => 'BSE']);
-        $this->assertSame('BSE', $service->forHolding($holding)['execution_exchange']);
-        $purchase->update(['source' => Transaction::SOURCE_BONUS]);
-        $this->assertSame('unknown', $service->forHolding($holding)['status']);
+        foreach (['NSE', 'BSE'] as $venue) {
+            foreach ([false, true] as $enrolled) {
+                foreach (['2020-01-01', '2026-12-01'] as $date) {
+                    $purchase->update(['execution_exchange' => $venue, 'dp_policy_enrolled' => $enrolled, 'transaction_date' => $date]);
+                    $this->assertSame(['status' => 'known', 'execution_exchange' => $venue], $service->forHolding($holding));
+                }
+            }
+        }
+    }
+
+    public function test_synthetic_non_purchase_shares_are_not_venue_evidence(): void
+    {
+        [, , , $holding] = $this->fixture();
+        $purchase = $this->trade($holding, 'buy', 10, 'NSE');
+        foreach ([Transaction::SOURCE_BONUS, Transaction::SOURCE_SPLIT] as $source) {
+            $purchase->update(['source' => $source]);
+            $this->assertSame('unknown', app(HoldingSellVenueService::class)->forHolding($holding)['status']);
+        }
+    }
+
+    public function test_sibling_holdings_share_one_ledger_read_without_cross_portfolio_or_stale_evidence(): void
+    {
+        [, , , $holding] = $this->fixture();
+        $this->trade($holding, 'buy', 10, 'NSE')->update(['dp_policy_enrolled' => false]);
+        $siblings = collect([$holding]);
+        for ($i = 1; $i <= 4; $i++) {
+            $sibling = clone $holding;
+            $sibling->owner_key = 'strategy:'.$i;
+            $this->trade($sibling, 'buy', 10, 'BSE', $sibling->owner_key);
+            $siblings->push($sibling);
+        }
+        $foreign = clone $holding;
+        $foreign->profile_id = $this->defaultPortfolioFor(User::factory()->create())->id;
+        $this->trade($foreign, 'buy', 10, 'BSE');
+        $siblings->push($foreign);
+        $reads = 0;
+        DB::listen(function ($query) use (&$reads) {
+            if (preg_match('/^select .*from ["`]portfolio_transactions["`]/i', $query->sql)) {
+                $reads++;
+            }
+        });
+        $service = app(HoldingSellVenueService::class);
+        $venues = $service->forHoldings($siblings);
+        $this->assertSame(2, $reads); // Six holdings, two distinct profile/stock ledgers.
+        $this->assertSame('NSE', $venues[0]['execution_exchange']);
+        foreach (range(1, 5) as $key) {
+            $this->assertSame('BSE', $venues[$key]['execution_exchange']);
+        }
+        $this->trade($holding, 'buy', 5, 'BSE');
+        $holding->quantity = 15;
+        $reads = 0;
+        $this->assertSame('mixed', $service->forHoldings($siblings)[0]['status']);
+        $this->assertSame(2, $reads); // A later request rereads; no persistent cache.
     }
 
     public function test_owner_and_portfolio_boundaries_and_ambiguous_allocation(): void
