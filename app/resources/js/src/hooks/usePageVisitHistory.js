@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useLocation } from 'react-router-dom';
-import { isLocalSellLocation } from '../utils/localSellActivity';
 import {
     addPageVisit,
     getPageVisitDescriptor,
@@ -18,9 +17,7 @@ function getSessionStorage() {
 }
 
 export default function usePageVisitHistory(user) {
-    const location = useLocation();
-    const { pathname } = location;
-    const localSellRoute = isLocalSellLocation(location);
+    const { pathname } = useLocation();
     const userId = user?.id ?? null;
     const [visits, setVisits] = useState(() => readPageVisitHistory(getSessionStorage(), userId));
     const visitKey = normalizeVisitPath(pathname);
@@ -40,8 +37,8 @@ export default function usePageVisitHistory(user) {
     }, [user, userId]);
 
     useEffect(() => {
-        if (!localSellRoute) recordVisit(pathname);
-    }, [pathname, recordVisit, localSellRoute]);
+        recordVisit(pathname);
+    }, [pathname, recordVisit]);
 
     return useMemo(() => ({
         visits,

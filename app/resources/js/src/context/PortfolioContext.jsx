@@ -8,7 +8,6 @@ import React, {
     useState,
 } from 'react';
 import api from '../api';
-import { isLocalSellOpen } from '../utils/localSellActivity';
 import { useAuth } from './AuthContext';
 import {
     clearActivePortfolioId,
@@ -23,10 +22,9 @@ import { registerPortfolioRecovery } from '../portfolio/portfolioRecovery';
 
 const PortfolioContext = createContext(null);
 
-export function PortfolioProvider({ children, initialBootstrap = null }) {
+export function PortfolioProvider({ children }) {
     const { isAuthenticated, user, loading: authLoading } = useAuth();
-    const [portfolios, setPortfolios] = useState(initialBootstrap?.portfolios || []);
-    const initialList = useRef(initialBootstrap?.portfolios || null);
+    const [portfolios, setPortfolios] = useState([]);
     const [activePortfolioId, setActivePortfolioIdState] = useState(() => getActivePortfolioId());
     const [loading, setLoading] = useState(false);
     const ownerIdRef = useRef(user?.id ?? null);
@@ -49,12 +47,6 @@ export function PortfolioProvider({ children, initialBootstrap = null }) {
 
     const refreshPortfolios = useCallback(async () => {
         const ownerId = user?.id ?? null;
-        if (initialList.current && (!isLocalSellOpen() || String(ownerId) !== String(initialBootstrap?.user?.id))) initialList.current = null;
-        if (initialList.current) {
-            const list = initialList.current;
-            if (ownerIdRef.current === ownerId) setPortfolios(list);
-            return list;
-        }
         const res = await api.get('/portfolios', { skipErrorToast: true });
         const list = res.data?.data ?? [];
         if (ownerIdRef.current === ownerId) setPortfolios(list);
@@ -116,17 +108,6 @@ export function PortfolioProvider({ children, initialBootstrap = null }) {
         }
         return subscribePortfolioCrossTab(user?.id, (message) => {
             if (message?.type === 'deleted') {
-                if (isLocalSellOpen()) {
-                    const deleted = String(message.portfolioId);
-                    if (initialList.current) initialList.current = initialList.current.filter(p => String(p.id) !== deleted);
-                    setPortfolios(list => list.filter(p => String(p.id) !== deleted));
-                    if (String(getActivePortfolioId()) === deleted) {
-                        clearActivePortfolioId();
-                        setActivePortfolioIdState(null);
-                        notifyPortfolioChanged(null, user?.id);
-                    }
-                    return;
-                }
                 bootstrap();
             }
         });
@@ -137,7 +118,7 @@ export function PortfolioProvider({ children, initialBootstrap = null }) {
             return undefined;
         }
         const onVisible = () => {
-            if (document.visibilityState === 'visible' && !isLocalSellOpen()) {
+            if (document.visibilityState === 'visible') {
                 bootstrap();
             }
         };

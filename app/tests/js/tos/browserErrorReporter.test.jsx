@@ -29,26 +29,6 @@ afterEach(() => {
 });
 
 describe('browser runtime error reporter', () => {
-    it('retains visible pending diagnostics until explicit resume authorization', async () => {
-        vi.useFakeTimers();
-        const fetch = vi.fn().mockResolvedValue({ status: 202 });
-        vi.stubGlobal('fetch', fetch);
-        const reporter = await loadReporter();
-        reporter.registerBrowserErrorReporter({ defer: true });
-        const pending = vi.fn();
-        window.addEventListener('stox-diagnostics-pending', pending);
-        reporter.reportReactRenderFailure();
-        await vi.advanceTimersByTimeAsync(1000);
-        expect(fetch).not.toHaveBeenCalled();
-        expect(reporter.pendingBrowserDiagnostics()).toBe(1);
-        expect(pending).toHaveBeenCalledTimes(1);
-        reporter.resumeBrowserErrorReporting();
-        await vi.advanceTimersByTimeAsync(250);
-        expect(fetch).toHaveBeenCalledTimes(1);
-        expect(reporter.pendingBrowserDiagnostics()).toBe(0);
-        window.removeEventListener('stox-diagnostics-pending', pending);
-    });
-
     it('drains distinct typed faults with base-aware URL and CSRF, without client evidence', async () => {
         vi.useFakeTimers();
         vi.setSystemTime(10_000);
@@ -132,63 +112,4 @@ describe('browser runtime error reporter', () => {
         await vi.advanceTimersByTimeAsync(5_000);
         expect(fetch).toHaveBeenCalledTimes(3); // bounded queue; no retry storm
     });
-});
-
-it('buffers an already registered reporter across SPA Sell and drains only after finish', async () => {
-    vi.useFakeTimers();
-    const fetch = vi.fn().mockResolvedValue({ status: 202 });
-    vi.stubGlobal('fetch', fetch);
-    const reporter = await loadReporter();
-    const { createLocalSellDraft, pauseForLocalSell, discardLocalSellDraft } = await import('../../../resources/js/src/utils/localSellActivity');
-    reporter.registerBrowserErrorReporter();
-    reporter.reportReactRenderFailure(); // queued before click
-    const id = createLocalSellDraft({}, 7, 1);
-    let release = pauseForLocalSell(id);
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(fetch).not.toHaveBeenCalled();
-    release(); release = pauseForLocalSell(id); // StrictMode / route swap
-    reporter.resumeBrowserErrorReporting();
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(fetch).not.toHaveBeenCalled();
-    expect(reporter.pendingBrowserDiagnostics()).toBe(1);
-    release(); discardLocalSellDraft(id);
-    await vi.advanceTimersByTimeAsync(251);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(JSON.parse(fetch.mock.calls[0][1].body)).toEqual({ type: 'react_render' });
-});
-
-// History can enter the waiting boundary while an earlier application POST is
-// still pending. Every subsequent item must observe that boundary.
-it('retains late batch items and new faults across a delayed POST and Sell history entry', async () => {
-    vi.useFakeTimers();
-    let complete;
-    const fetch = vi.fn().mockImplementationOnce(() => new Promise(resolve => { complete = resolve; }))
-        .mockResolvedValue({ status: 202 });
-    vi.stubGlobal('fetch', fetch);
-    const reporter = await loadReporter();
-    const activity = await import('../../../resources/js/src/utils/localSellActivity');
-    const work = await import('../../../resources/js/src/utils/operationRequests');
-    reporter.registerBrowserErrorReporter();
-    reporter.reportReactRenderFailure();
-    dispatchRejection(new Error('second fault'));
-    await vi.advanceTimersByTimeAsync(250);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(work.outstandingOperationWork()).toBe(0);
-    expect(work.outstandingDiagnosticWork()).toBe(1);
-    const id = activity.createLocalSellDraft({}, 7, 1);
-    expect(id).toBeTruthy();
-    const release = activity.pauseForLocalSell(id);
-    window.dispatchEvent(new ErrorEvent('error', {
-        error: new Error('third fault'), filename: `${window.location.origin}/build/assets/app.js`,
-    }));
-    complete({ status: 202 });
-    await vi.advanceTimersByTimeAsync(1000);
-    expect(work.outstandingOperationWork()).toBe(0);
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(reporter.pendingBrowserDiagnostics()).toBe(2);
-    release(); activity.discardLocalSellDraft(id);
-    await vi.advanceTimersByTimeAsync(251);
-    expect(fetch.mock.calls.map(([, options]) => JSON.parse(options.body).type))
-        .toEqual(['react_render', 'unhandled_rejection', 'uncaught_exception']);
-    expect(reporter.pendingBrowserDiagnostics()).toBe(0);
 });

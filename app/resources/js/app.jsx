@@ -4,10 +4,8 @@ import 'bootstrap-icons/font/bootstrap-icons.css';
 import 'bootstrap/dist/js/bootstrap.bundle.min.js';
 import './src/styles/lido-app.css';
 import React from 'react';
-import SellResumeGate from './src/components/SellResumeGate';
-import { isSellRefreshDocument, isLocalSellLocation, getActiveLocalSellId } from './src/utils/localSellActivity';
 import { createRoot } from 'react-dom/client';
-import { BrowserRouter, useLocation } from 'react-router-dom';
+import { BrowserRouter } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
 import App from './src/App';
 import { AuthProvider } from './src/context/AuthContext';
@@ -16,15 +14,12 @@ import { ThemeProvider } from './src/context/ThemeContext';
 import { getAppBase } from './src/appBase';
 import { appQueryClient } from './src/queryClient';
 import { registerBrowserOpenTelemetry } from './src/telemetry/otelBrowser';
-import { registerBrowserErrorReporter, resumeBrowserErrorReporting } from './src/telemetry/browserErrorReporter';
+import { registerBrowserErrorReporter } from './src/telemetry/browserErrorReporter';
 
 const routerBasename = getAppBase() || undefined;
 
-const needsSellResume = isSellRefreshDocument();
-registerBrowserErrorReporter({ defer: needsSellResume });
-if (!needsSellResume) {
-    registerBrowserOpenTelemetry();
-}
+registerBrowserErrorReporter();
+registerBrowserOpenTelemetry();
 
 function showBootFailure(message, error) {
     const lines = [
@@ -49,29 +44,6 @@ function showBootFailure(message, error) {
     }
 }
 
-function ApplicationEntry() {
-    const [bootstrap, setBootstrap] = React.useState(null);
-    const [recoveryId, setRecoveryId] = React.useState(null);
-    const [requiresResume, setRequiresResume] = React.useState(needsSellResume);
-    React.useEffect(() => {
-        const requireResume = () => { setRecoveryId(getActiveLocalSellId()); setBootstrap(null); setRequiresResume(true); };
-        window.addEventListener('local-sell-recovery-required', requireResume);
-        return () => window.removeEventListener('local-sell-recovery-required', requireResume);
-    }, []);
-    const location = useLocation();
-    React.useEffect(() => {
-        if (bootstrap && !isLocalSellLocation(location)) registerBrowserOpenTelemetry();
-    }, [bootstrap, location]);
-    if (requiresResume && !bootstrap) return <SellResumeGate saleId={recoveryId} onResume={(data) => {
-        resumeBrowserErrorReporting();
-        // Route telemetry/polling remain paused by the local sale workflow.
-        setBootstrap(data);
-    }} />;
-    return <AuthProvider initialBootstrap={bootstrap}>
-        <PortfolioProvider initialBootstrap={bootstrap}><App /></PortfolioProvider>
-    </AuthProvider>;
-}
-
 try {
     const rootEl = document.getElementById('app');
     createRoot(rootEl).render(
@@ -79,7 +51,11 @@ try {
             <QueryClientProvider client={appQueryClient}>
               <BrowserRouter basename={routerBasename}>
                 <ThemeProvider>
-                    <ApplicationEntry />
+                    <AuthProvider>
+                        <PortfolioProvider>
+                            <App />
+                        </PortfolioProvider>
+                    </AuthProvider>
                 </ThemeProvider>
               </BrowserRouter>
             </QueryClientProvider>

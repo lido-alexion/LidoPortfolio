@@ -21,22 +21,22 @@ export function buildSellPrefillFromHolding(holding) {
     }
 
     const summary = holding.stoploss_summary || holding.summary || {};
-    const latestClose = summary.latest_close != null ? Number(summary.latest_close) : null;
+    const rawPrice = Object.hasOwn(holding, 'sell_price') ? holding.sell_price : summary.latest_close;
+    const latestClose = rawPrice != null ? Number(rawPrice) : null;
     const price = Number.isFinite(latestClose) && latestClose > 0 ? latestClose : null;
-    const ownerKey = holding.owner_key || (holding.strategy_id != null ? `strategy:${holding.strategy_id}` : 'unmanaged');
+    const ownerKey = holding.owner_key || (holding.is_unmanaged ? 'unmanaged' : null);
 
     return {
         stock: {
             id: stock.id,
             symbol: stock.symbol,
             name: stock.name || stock.symbol,
-            exchange: stock.exchange || '',
+            exchange: stock.exchange || 'NSE',
             is_dual_listed: Boolean(stock.is_dual_listed),
         },
-        // Listing-based suggestion only. The Add Transaction page requires
-        // contract-note confirmation before this becomes an execution venue.
-        execution_exchange: ['NSE', 'BSE'].includes(stock.exchange) ? stock.exchange : '',
-        quantity,
+        quantity: holding.sell_venue?.status === 'mixed' ? '' : quantity,
+        execution_exchange: holding.sell_venue?.execution_exchange || 'NSE',
+        venue_status: holding.sell_venue?.status || 'unknown',
         price,
         owner_key: ownerKey,
         strategy_id: holding.strategy_id != null ? Number(holding.strategy_id) : null,

@@ -1,26 +1,11 @@
-import { isLocalSellOpen, subscribeLocalSellActivity } from '../utils/localSellActivity';
-import { optionalDiagnosticFetch } from '../utils/operationRequests';
 import { appUrl } from '../appBase';
 
 const MAX_QUEUE = 8;
 const DEDUPE_MS = 60_000;
 const seen = new Map();
 let queue = [];
-// Retain the accepted batch separately so new bounded-queue arrivals cannot
-// evict its unshipped remainder while Sell pauses delivery.
-let batch = [];
 let timer = null;
 let registered = false;
-let deferred = false;
-let flushing = false;
-subscribeLocalSellActivity(active => {
-    if (!active && !deferred && (queue.length || batch.length) && !timer) timer = setTimeout(flush, 250);
-});
-export const pendingBrowserDiagnostics = () => queue.length + batch.length;
-export function resumeBrowserErrorReporting() {
-    deferred = false;
-    if ((queue.length || batch.length) && !isLocalSellOpen() && !timer) timer = setTimeout(flush, 250);
-}
 
 function enqueue(type) {
     try {
@@ -31,42 +16,35 @@ function enqueue(type) {
         if (seen.size > 8) seen.delete(seen.keys().next().value);
         if (queue.length >= MAX_QUEUE) queue.shift();
         queue.push(type);
-        if (deferred || isLocalSellOpen()) window.dispatchEvent(new Event('stox-diagnostics-pending'));
-        else if (!timer) timer = setTimeout(flush, 250);
+        if (!timer) timer = setTimeout(flush, 250);
     } catch { /* diagnostics must never replace the original application failure */ }
 }
 
 async function flush() {
     timer = null;
-    if (flushing || deferred || isLocalSellOpen() || (!queue.length && !batch.length)) return;
-    flushing = true;
+    const batch = queue.splice(0, MAX_QUEUE);
+    if (!batch.length) return;
     let csrf = null;
     try {
         const match = document.cookie.match(/(?:^|;\s*)XSRF-TOKEN=([^;]+)/);
         if (match) csrf = decodeURIComponent(match[1]);
     } catch { /* malformed cookie: request will fail closed at auth/CSRF middleware */ }
 
-    try {
-        while ((queue.length || batch.length) && !deferred && !isLocalSellOpen()) {
-            if (!batch.length) batch = queue.splice(0, MAX_QUEUE);
-            const type = batch.shift();
-            try {
-                await optionalDiagnosticFetch(appUrl('/api/ops/browser-errors'), {
-                    method: 'POST', credentials: 'include', keepalive: true,
-                    headers: {
-                        'Content-Type': 'application/json', Accept: 'application/json',
-                        'X-Requested-With': 'XMLHttpRequest',
-                        'X-StoX-Skip-Api-Failure-Reporting': '1',
-                        ...(csrf ? { 'X-XSRF-TOKEN': csrf } : {}),
-                    },
-                    body: JSON.stringify({ type }),
-                });
-            } catch { /* no logging or retry; reporter failures cannot recurse */ }
-        }
-    } finally {
-        flushing = false;
-        if ((queue.length || batch.length) && !deferred && !isLocalSellOpen() && !timer) timer = setTimeout(flush, 250);
+    for (const type of batch) {
+        try {
+            await fetch(appUrl('/api/ops/browser-errors'), {
+                method: 'POST', credentials: 'include', keepalive: true,
+                headers: {
+                    'Content-Type': 'application/json', Accept: 'application/json',
+                    'X-Requested-With': 'XMLHttpRequest',
+                    'X-StoX-Skip-Api-Failure-Reporting': '1',
+                    ...(csrf ? { 'X-XSRF-TOKEN': csrf } : {}),
+                },
+                body: JSON.stringify({ type }),
+            });
+        } catch { /* no logging or retry; reporter failures cannot recurse */ }
     }
+    if (queue.length && !timer) timer = setTimeout(flush, 250);
 }
 
 function isExpectedRejection(reason) {
@@ -80,10 +58,9 @@ function isExpectedRejection(reason) {
     return /(?:chrome|moz|safari-web)-extension:\/\//i.test(String(reason.stack || ''));
 }
 
-export function registerBrowserErrorReporter({ defer = false } = {}) {
+export function registerBrowserErrorReporter() {
     if (registered || typeof window === 'undefined') return false;
     registered = true;
-    deferred = defer;
     window.addEventListener('error', (event) => {
         // Compare the event's own dispatch identities; test/browser wrappers may
         // expose a different Window proxy through the global binding.

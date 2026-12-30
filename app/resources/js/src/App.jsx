@@ -1,7 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { getToastAutoDismissMs } from './toast';
 import { Navigate, Route, Routes, useLocation } from 'react-router-dom';
-import { isLocalSellLocation } from './utils/localSellActivity';
 import { recordRouteView } from './telemetry/lidoTelemetry';
 import AppHeader from './components/AppHeader';
 import PageChrome from './components/navigation/PageChrome';
@@ -309,17 +308,15 @@ function AuthenticatedShell({ user, isDocumentationRoute }) {
 
 function App() {
     const { user, isAuthenticated, loading } = useAuth();
-    const location = useLocation();
-    const { pathname } = location;
-    const localSellRoute = isLocalSellLocation(location);
+    const { pathname } = useLocation();
     const [toast, setToast] = useState(null);
     const dismissTimerRef = useRef(null);
     const isDocumentationRoute = pathname === '/documentation' || pathname.startsWith('/documentation/');
     const isPublicWikiRoute = pathname.startsWith('/wiki/shared/');
 
     useEffect(() => {
-        if (!localSellRoute) recordRouteView(pathname);
-    }, [pathname, localSellRoute]);
+        recordRouteView(pathname);
+    }, [pathname]);
 
     const dismissToast = useCallback(() => {
         if (dismissTimerRef.current) {

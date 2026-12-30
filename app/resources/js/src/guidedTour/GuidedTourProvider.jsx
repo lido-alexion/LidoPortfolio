@@ -9,7 +9,6 @@ import React, {
 } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import api from '../api';
-import { isLocalSellLocation, isLocalSellOpen } from '../utils/localSellActivity';
 import { useSidebar } from '../context/SidebarContext';
 import GuidedTourWelcomeModal from './GuidedTourWelcomeModal';
 import GuidedTourOverlay from './GuidedTourOverlay';
@@ -46,9 +45,7 @@ function waitForTarget(selector, timeoutMs, intervalMs = 200) {
 
 export function GuidedTourProvider({ children, user }) {
     const navigate = useNavigate();
-    const location = useLocation();
-    const { pathname } = location;
-    const salePaused = isLocalSellLocation(location);
+    const { pathname } = useLocation();
     const { openOverlay, closeOverlay, isLayoutMode } = useSidebar();
 
     const [serverState, setServerState] = useState(null);
@@ -67,20 +64,19 @@ export function GuidedTourProvider({ children, user }) {
     const targetWaitMs = serverState?.target_wait_ms ?? 4000;
 
     const refreshState = useCallback(async () => {
-        if (isLocalSellOpen()) return null;
         const { data } = await api.get('/guided-tour');
         setServerState(data.data);
         return data.data;
     }, []);
 
     useEffect(() => {
-        if (salePaused || !user || user.is_admin) {
+        if (!user || user.is_admin) {
             setLoading(false);
             return;
         }
         refreshState()
             .then((payload) => {
-                if (!isLocalSellOpen() && payload?.show_welcome_prompt) {
+                if (payload?.show_welcome_prompt) {
                     setWelcomeOpen(true);
                 }
             })
@@ -88,19 +84,18 @@ export function GuidedTourProvider({ children, user }) {
                 /* fail soft */
             })
             .finally(() => setLoading(false));
-    }, [user, refreshState, salePaused]);
+    }, [user, refreshState]);
 
     useEffect(() => {
-        if (salePaused || isLocalSellOpen() || !welcomeOpen || welcomeRecordedRef.current) {
+        if (!welcomeOpen || welcomeRecordedRef.current) {
             return;
         }
         welcomeRecordedRef.current = true;
         api.put('/guided-tour', { action: 'record_welcome_shown' }).catch(() => {});
         logGuidedTourEvent('welcome_shown');
-    }, [welcomeOpen, salePaused]);
+    }, [welcomeOpen]);
 
     const applyAction = useCallback(async (action, body = {}) => {
-        if (isLocalSellOpen()) return null;
         const { data } = await api.put('/guided-tour', { action, ...body });
         setServerState(data.data);
         return data.data;
@@ -139,7 +134,7 @@ export function GuidedTourProvider({ children, user }) {
     }, []);
 
     const computeTargetRect = useCallback((el) => {
-        if (!el || isLocalSellOpen()) {
+        if (!el) {
             return null;
         }
         const rect = el.getBoundingClientRect();
@@ -152,7 +147,7 @@ export function GuidedTourProvider({ children, user }) {
     }, []);
 
     const prepareStep = useCallback(async (step) => {
-        if (!step || isLocalSellOpen()) {
+        if (!step) {
             return null;
         }
         if (step.openSidebar && !isLayoutMode) {
@@ -162,7 +157,7 @@ export function GuidedTourProvider({ children, user }) {
             navigate(step.route);
         }
         const el = await waitForTarget(step.target, targetWaitMs);
-        if (!el || isLocalSellOpen()) {
+        if (!el) {
             return null;
         }
         el.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
@@ -170,12 +165,10 @@ export function GuidedTourProvider({ children, user }) {
     }, [computeTargetRect, isLayoutMode, navigate, openOverlay, pathname, targetWaitMs]);
 
     const startTour = useCallback(async ({ restart = false, fromManual = false } = {}) => {
-        if (isLocalSellOpen()) return;
         const payload = await applyAction('begin', {
             step_id: restart ? INVESTOR_TOUR_STEPS[0]?.id : (serverState?.current_step_id || INVESTOR_TOUR_STEPS[0]?.id),
             restart,
         });
-        if (!payload || isLocalSellOpen()) return;
         const step = resolveTourStep(
             restart ? INVESTOR_TOUR_STEPS[0]?.id : payload.current_step_id,
         );
@@ -187,7 +180,6 @@ export function GuidedTourProvider({ children, user }) {
             step_id: step?.id,
         });
         const rect = await prepareStep(step);
-        if (isLocalSellOpen()) return;
         if (!rect && step) {
             setSkippedSteps((prev) => [...prev, step.id]);
             const next = nextTourStep(step.id);
@@ -195,7 +187,6 @@ export function GuidedTourProvider({ children, user }) {
                 setCurrentStepId(next.id);
                 await applyAction('update_step', { step_id: next.id });
                 const nextRect = await prepareStep(next);
-                if (isLocalSellOpen()) return;
                 setTargetRect(nextRect);
             } else {
                 setTargetRect(null);
@@ -227,14 +218,12 @@ export function GuidedTourProvider({ children, user }) {
 
     const goToStep = useCallback(async (stepId) => {
         const step = resolveTourStep(stepId);
-        if (!step || isLocalSellOpen()) {
+        if (!step) {
             return;
         }
         setCurrentStepId(step.id);
         await applyAction('update_step', { step_id: step.id });
-        if (isLocalSellOpen()) return;
         const rect = await prepareStep(step);
-        if (isLocalSellOpen()) return;
         if (!rect) {
             setSkippedSteps((prev) => [...prev, step.id]);
             logGuidedTourEvent('step_skipped', { step_id: step.id });
@@ -304,13 +293,13 @@ export function GuidedTourProvider({ children, user }) {
     }, [tourActive, currentStepId, computeTargetRect]);
 
     const value = useMemo(() => ({
-        eligible: !salePaused && Boolean(serverState?.eligible),
-        canManualRelaunch: !salePaused && Boolean(serverState?.can_manual_relaunch),
+        eligible: Boolean(serverState?.eligible),
+        canManualRelaunch: Boolean(serverState?.can_manual_relaunch),
         launchTour: (restart = false) => {
             window.dispatchEvent(new CustomEvent('lido-guided-tour-launch', { detail: { restart } }));
         },
         loading,
-    }), [serverState, loading, salePaused]);
+    }), [serverState, loading]);
 
     const currentStep = resolveTourStep(currentStepId);
     const currentIdx = stepIndex(currentStepId);
@@ -322,7 +311,7 @@ export function GuidedTourProvider({ children, user }) {
     return (
         <GuidedTourContext.Provider value={value}>
             {children}
-            {!salePaused && !user?.is_admin && !loading && (
+            {!user?.is_admin && !loading && (
                 <>
                     <GuidedTourWelcomeModal
                         open={welcomeOpen}

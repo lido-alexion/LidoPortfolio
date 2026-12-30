@@ -270,6 +270,33 @@ class ExecutionVenueDpFeeLifecycleTest extends TestCase
         $this->trade($profile, $stock, 'sell', 1, '2026-11-18', ['simulation_origin' => 'investor_intervention']);
     }
 
+    public function test_sell_navigation_then_save_preserves_cash_fees_and_remaining_holdings(): void
+    {
+        [$user, $profile] = $this->account('SellNavigation');
+        $stock = $this->stock('SELLNAV');
+        $this->trade($profile, $stock, 'buy', 10, '2026-11-17', ['execution_exchange' => 'BSE']);
+        $beforeCash = app(CashManagementService::class)->balance($profile);
+        $beforeCount = Transaction::query()->count();
+        $this->actingAs($user)->withHeader('X-Portfolio-Id', (string) $profile->id);
+        $this->getJson('/api/holdings')->assertOk()->assertJsonPath('data.0.sell_venue.execution_exchange', 'BSE');
+        $this->getJson('/api/transactions?scope=open')->assertOk();
+        $this->getJson('/api/settings')->assertOk();
+        $this->getJson('/api/holdings')->assertOk();
+        $this->assertSame($beforeCount, Transaction::query()->count());
+        $this->assertEquals($beforeCash, app(CashManagementService::class)->balance($profile));
+        $saved = $this->postJson('/api/transactions', [
+            'stock_id' => $stock->id, 'type' => 'sell', 'owner_key' => 'unmanaged',
+            'quantity' => 4, 'price' => 230, 'execution_exchange' => 'NSE',
+            'transaction_date' => '2026-11-18',
+        ], ['Idempotency-Key' => 'sell-navigation-save-001'])->assertCreated()->json('data');
+        $this->assertSame('NSE', $saved['execution_exchange']);
+        $this->assertEqualsWithDelta(15.34, (float) $saved['dp_fee_amount'], 0.0001);
+        $this->assertEqualsWithDelta($beforeCash + 920 - (float) $saved['fees'], app(CashManagementService::class)->balance($profile), 0.0001);
+        $this->assertCashLedgerMatchesAccount($profile);
+        $this->getJson('/api/holdings')->assertOk()->assertJsonPath('data.0.quantity', '6.0000');
+        $this->assertEquals(520, Transaction::query()->findOrFail($saved['id'])->realized_pl);
+    }
+
     public function test_api_persists_edited_execution_venue_and_reprices_exchange_components(): void
     {
         [$user, $profile] = $this->account('Venue');

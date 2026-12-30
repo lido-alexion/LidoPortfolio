@@ -16,7 +16,6 @@ export default function ComboButton({
     size = 'sm',
     className = '',
     disabled = false,
-    primaryDisabled = false,
     title,
     ariaLabel,
 }) {
@@ -127,7 +126,7 @@ export default function ComboButton({
                 <button
                     type="button"
                     className={buttonClass}
-                    disabled={disabled || primaryDisabled}
+                    disabled={disabled}
                     aria-label={ariaLabel}
                     onClick={onPrimaryClick}
                 >

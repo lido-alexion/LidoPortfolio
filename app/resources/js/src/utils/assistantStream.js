@@ -1,8 +1,7 @@
-import { trackOperationWork } from './operationRequests';
 import { appUrl } from '../appBase';
 import { ensureCsrfCookie, getRequestCsrfToken, isPlainCsrfToken } from '../auth/csrf';
 
-async function consumeAssistant(input, signal, onEvent) {
+export async function streamAssistant(input, signal, onEvent) {
     await ensureCsrfCookie();
     const response = await fetch(appUrl('/api/ai/assistant/stream'), {
         method: 'POST', credentials: 'same-origin', signal,
@@ -30,12 +29,6 @@ async function consumeAssistant(input, signal, onEvent) {
         }
         if (!completed) throw new Error('Stream interrupted');
     } finally { await reader.cancel(); reader.releaseLock(); }
-}
-
-export async function streamAssistant(input, signal, onEvent) {
-    const done = trackOperationWork();
-    try { return await consumeAssistant(input, signal, onEvent); }
-    finally { done(); }
 }
 
 export function safeSourceUrl(url) {
