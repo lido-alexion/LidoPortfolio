@@ -121,7 +121,8 @@ class HoldingSellPreparationTest extends TestCase
             'manual BSE' => [Transaction::SOURCE_MANUAL, 'BSE', 'mixed', null],
             'recommendation BSE' => [Transaction::SOURCE_RECOMMENDATION, 'BSE', 'mixed', null],
             'empty venue' => [Transaction::SOURCE_OTHER, '', 'unknown', null],
-            'invalid venue' => [Transaction::SOURCE_OTHER, 'INVALID', 'unknown', null],
+            // Unknown historical venue within the persisted VARCHAR(3) contract.
+            'invalid venue' => [Transaction::SOURCE_OTHER, 'XXX', 'unknown', null],
             'synthetic split NSE' => [Transaction::SOURCE_SPLIT, 'NSE', 'unknown', null],
             'synthetic split BSE' => [Transaction::SOURCE_SPLIT, 'BSE', 'unknown', null],
             'synthetic bonus NSE' => [Transaction::SOURCE_BONUS, 'NSE', 'unknown', null],
