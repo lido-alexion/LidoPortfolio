@@ -12,6 +12,7 @@ use App\Models\Transaction;
 use App\Models\User;
 use App\Services\CorporateActionService;
 use App\Services\HoldingsCalculationService;
+use App\Services\HoldingSellVenueService;
 use App\Services\Risk\OwnershipEpisodeService;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Facades\Http;
@@ -153,6 +154,7 @@ class CorporateActionOd10OwnershipTest extends TestCase
             'fees' => 0,
             'transaction_date' => '2026-01-01',
             'recommendation_id' => $recA->id,
+            'execution_exchange' => 'NSE',
             'source' => Transaction::SOURCE_RECOMMENDATION,
         ]);
         Transaction::query()->create([
@@ -164,6 +166,7 @@ class CorporateActionOd10OwnershipTest extends TestCase
             'fees' => 0,
             'transaction_date' => '2026-01-02',
             'recommendation_id' => $recB->id,
+            'execution_exchange' => 'BSE',
             'source' => Transaction::SOURCE_RECOMMENDATION,
         ]);
 
@@ -189,6 +192,13 @@ class CorporateActionOd10OwnershipTest extends TestCase
         $this->assertEquals(100.0, (float) $txB->quantity);
         $this->assertEquals(20.0, (float) $txA->price);
         $this->assertEquals(20.0, (float) $txB->price);
+        $this->assertNotNull($txA->corporate_action_id);
+        $this->assertNotNull($txB->corporate_action_id);
+        $venues = app(HoldingSellVenueService::class)->forHoldings($lots);
+        $this->assertSame(['status' => 'known', 'execution_exchange' => 'NSE'],
+            $venues->get(Holding::ownerKeyFor($strategyA->id)));
+        $this->assertSame(['status' => 'known', 'execution_exchange' => 'BSE'],
+            $venues->get(Holding::ownerKeyFor($strategyB->id)));
     }
 
     public function test_case4_downstream_holdings_no_artificial_unmanaged_ca_lot(): void

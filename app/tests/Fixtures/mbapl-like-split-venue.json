@@ -1,0 +1,100 @@
+{
+  "description": "Synthetic MBAPL-like split example; no production export or personal identifiers. IDs, prices, dates and post-split buys are illustrative.",
+  "stock": {
+    "symbol": "MBAPLTEST",
+    "exchange": "NSE",
+    "name": "Synthetic MBAPL-like split fixture"
+  },
+  "action": {
+    "action_type": "split",
+    "ratio_from": 1,
+    "ratio_to": 5,
+    "ex_date": "2026-07-03",
+    "split_scope": "before_ex_date"
+  },
+  "transactions": [
+    {
+      "id": 101,
+      "type": "buy",
+      "quantity": 285,
+      "price": 100.0,
+      "transaction_date": "2026-01-01",
+      "source": "other",
+      "execution_exchange": "NSE",
+      "owner_key": "unmanaged"
+    },
+    {
+      "id": 102,
+      "type": "buy",
+      "quantity": 355,
+      "price": 110.0,
+      "transaction_date": "2026-01-02",
+      "source": "other",
+      "execution_exchange": "NSE",
+      "owner_key": "unmanaged"
+    },
+    {
+      "id": 103,
+      "type": "buy",
+      "quantity": 440,
+      "price": 113.054,
+      "transaction_date": "2026-01-03",
+      "source": "other",
+      "execution_exchange": "NSE",
+      "owner_key": "unmanaged"
+    },
+    {
+      "id": 104,
+      "type": "buy",
+      "quantity": 20,
+      "price": 110,
+      "transaction_date": "2026-08-01",
+      "source": "manual",
+      "execution_exchange": "NSE",
+      "owner_key": "unmanaged"
+    },
+    {
+      "id": 105,
+      "type": "buy",
+      "quantity": 30,
+      "price": 120,
+      "transaction_date": "2026-08-02",
+      "source": "manual",
+      "execution_exchange": "NSE",
+      "owner_key": "unmanaged"
+    }
+  ],
+  "metadata": {
+    "factor": 5,
+    "split_scope": "before_ex_date",
+    "adjustments": [
+      {
+        "transaction_id": 101,
+        "type": "buy",
+        "transaction_date": "2026-01-01",
+        "old_quantity": 57,
+        "old_price": 500,
+        "new_quantity": 285,
+        "new_price": 100.0
+      },
+      {
+        "transaction_id": 102,
+        "type": "buy",
+        "transaction_date": "2026-01-02",
+        "old_quantity": 71,
+        "old_price": 550,
+        "new_quantity": 355,
+        "new_price": 110.0
+      },
+      {
+        "transaction_id": 103,
+        "type": "buy",
+        "transaction_date": "2026-01-03",
+        "old_quantity": 88,
+        "old_price": 565.27,
+        "new_quantity": 440,
+        "new_price": 113.054
+      }
+    ]
+  }
+}
