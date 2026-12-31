@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Models\CorporateAction;
 use App\Models\Holding;
 use App\Models\Transaction;
 use Illuminate\Support\Collection;
@@ -20,6 +21,8 @@ class HoldingSellVenueService
     public function forHoldings(Collection $holdings): Collection
     {
         $results = collect();
+        $profileActions = [];
+        $stocksByProfile = $holdings->groupBy('profile_id')->map(fn ($rows) => $rows->pluck('stock_id')->unique());
         foreach ($holdings->groupBy(fn (Holding $holding) => $holding->profile_id.':'.$holding->stock_id, preserveKeys: true) as $siblings) {
             $holding = $siblings->first();
             $transactions = Transaction::query()
@@ -27,7 +30,21 @@ class HoldingSellVenueService
                 ->where('profile_id', $holding->profile_id)
                 ->where('stock_id', $holding->stock_id)
                 ->orderBy('transaction_date')->orderBy('id')->get();
-            $lots = $this->remainingLots($transactions);
+            $splitPurchases = [];
+            if ($transactions->contains(fn ($tx) => $tx->corporate_action_id !== null)) {
+                // A supported edit can move a bonus to another stock before a
+                // split replaces its link. Include portfolio-wide bonus history,
+                // but only use this stock's split snapshots as positive evidence.
+                // Load once per profile per call, shared by all stocks and owners.
+                $actions = $profileActions[$holding->profile_id] ??= CorporateAction::query()
+                    ->where('profile_id', $holding->profile_id)
+                    ->where(fn ($query) => $query
+                        ->whereIn('stock_id', $stocksByProfile[$holding->profile_id])
+                        ->orWhere('action_type', 'bonus'))
+                    ->orderBy('id')->get(['id', 'stock_id', 'action_type', 'applied_at', 'metadata']);
+                $splitPurchases = $this->splitPurchaseEvidence($actions, (int) $holding->stock_id);
+            }
+            $lots = $this->remainingLots($transactions, $splitPurchases);
             foreach ($siblings as $key => $sibling) {
                 $results->put($key, $this->venueForHolding($sibling, $lots));
             }
@@ -36,7 +53,56 @@ class HoldingSellVenueService
         return $results;
     }
 
-    private function remainingLots(Collection $transactions): ?array
+    /**
+     * Split snapshots prove a row existed as a paid buy before adjustment.
+     * Source, price and date are editable, and another split replaces the action
+     * link. Once bonus history exists anywhere in this portfolio, a newly
+     * encountered row could be an edited bonus: without earlier purchase
+     * evidence it must remain unknown.
+     * This deliberately leaves ambiguous legacy histories unknown.
+     */
+    private function splitPurchaseEvidence(Collection $actions, int $stockId): array
+    {
+        $evidence = [];
+        $rejected = [];
+        $bonusSeen = false;
+        foreach ($actions as $action) {
+            if ($action->action_type === 'bonus') {
+                $bonusSeen = true;
+            }
+            if ($action->stock_id !== $stockId || $action->action_type !== 'split' || $action->applied_at === null) {
+                continue;
+            }
+            $adjustments = $action->metadata['adjustments'] ?? null;
+            if (! is_array($adjustments)) {
+                continue;
+            }
+            foreach ($adjustments as $row) {
+                if (! is_array($row) || ! isset($row['transaction_id'])) {
+                    continue;
+                }
+                $id = $row['transaction_id'];
+                if (! is_int($id) && (! is_string($id) || ! ctype_digit($id))) {
+                    continue;
+                }
+                if (($row['type'] ?? null) !== 'buy'
+                    || ! is_numeric($row['old_price'] ?? null) || (float) $row['old_price'] <= 0
+                    || ! is_numeric($row['old_quantity'] ?? null) || (float) $row['old_quantity'] <= 0) {
+                    $rejected[$id] = true;
+                    unset($evidence[$id]);
+
+                    continue;
+                }
+                if (! isset($rejected[$id]) && (! $bonusSeen || isset($evidence[$id]))) {
+                    $evidence[$id][$action->id] = true;
+                }
+            }
+        }
+
+        return $evidence;
+    }
+
+    private function remainingLots(Collection $transactions, array $splitPurchases): ?array
     {
         // A fully closed stock episode has no remaining purchases. Historical
         // attribution gaps in that episode must not taint a subsequent entry.
@@ -70,10 +136,11 @@ class HoldingSellVenueService
             }
             if ($transaction->type === 'buy') {
                 $venue = $transaction->execution_exchange;
-                // Use recorded purchase venues regardless of fee policy or date.
-                // Synthetic shares are not purchase fills.
-                if ($transaction->corporate_action_id !== null
-                    || in_array($transaction->source, [Transaction::SOURCE_SPLIT, Transaction::SOURCE_BONUS], true)) {
+                // Corporate-action links need historical purchase evidence, not
+                // just a mutable non-synthetic source or the latest action type.
+                if (in_array($transaction->source, [Transaction::SOURCE_SPLIT, Transaction::SOURCE_BONUS], true)
+                    || ($transaction->corporate_action_id !== null
+                        && ! isset($splitPurchases[$transaction->id][$transaction->corporate_action_id]))) {
                     $venue = null;
                 }
                 $lots[] = ['quantity' => $quantity, 'venue' => $venue, 'owner' => $owners[$transaction->id]];
